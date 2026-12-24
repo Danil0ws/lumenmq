@@ -70,72 +70,70 @@ fn advertised_endpoint(broker: &Broker, listener: &Listener) -> (String, i32) {
 fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::net::TcpStream) {
     broker
         .metrics
-        .connections_active
-        .fetch_add(1, Ordering::Relaxed);
-    broker
-        .metrics
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
     let (advertise_host, port) = advertised_endpoint(&broker, &listener);
     // TLS wrap
-    let mut conn: tls::Conn = if listener.tls == "tls" || listener.tls == "mtls" {
-        #[cfg(feature = "full")]
-        {
-            let alpn: &[&[u8]] = match listener.protocol.as_str() {
-                "kafka" => &[b"kafka"],
-                "aws-http" | "http" => &[b"http/1.1"],
-                _ => &[b"lumenmq/1"],
-            };
-            let ca = if listener.tls == "mtls" {
-                listener.client_ca.as_str()
-            } else {
-                ""
-            };
-            match tls::server_config_ex(
-                &listener.cert,
-                &listener.key,
-                ca,
-                alpn,
-                &listener.certs_dir,
-                &listener.crl,
-                &listener.ocsp,
-            )
-            .and_then(|cfg| tls::accept_tls(stream, cfg))
+    let mut conn: tls::Conn =
+        if util::tls_enabled(&listener.tls) || util::mtls_required(&listener.tls, &listener.auth) {
+            #[cfg(feature = "full")]
             {
-                Ok(c) => c,
-                Err(e) => {
-                    broker
-                        .metrics
-                        .tls_handshake_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    log(
-                        "warn",
-                        "tls",
-                        &format!("handshake failed on {}: {e}", listener.name),
-                        "",
-                    );
-                    broker
-                        .metrics
-                        .connections_active
-                        .fetch_sub(1, Ordering::Relaxed);
-                    return;
+                let alpn: &[&[u8]] = match listener.protocol.as_str() {
+                    "kafka" => &[b"kafka"],
+                    "aws-http" | "http" => &[b"http/1.1"],
+                    _ => &[b"lumenmq/1"],
+                };
+                let ca = if util::mtls_required(&listener.tls, &listener.auth) {
+                    listener.client_ca.as_str()
+                } else {
+                    ""
+                };
+                match tls::server_config_ex(
+                    &listener.cert,
+                    &listener.key,
+                    ca,
+                    alpn,
+                    &listener.certs_dir,
+                    &listener.crl,
+                    &listener.ocsp,
+                )
+                .and_then(|cfg| tls::accept_tls(stream, cfg))
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        broker
+                            .metrics
+                            .tls_handshake_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        log(
+                            "warn",
+                            "tls",
+                            &format!("handshake failed on {}: {e}", listener.name),
+                            "",
+                        );
+                        broker
+                            .metrics
+                            .connections_active
+                            .fetch_sub(1, Ordering::Relaxed);
+                        return;
+                    }
                 }
             }
-        }
-        #[cfg(not(feature = "full"))]
-        {
-            log("error", "tls", "tls listener requires full feature", "");
-            broker
-                .metrics
-                .connections_active
-                .fetch_sub(1, Ordering::Relaxed);
-            return;
-        }
-    } else {
-        tls::Conn::Plain(stream)
-    };
-    let https = listener.tls != "off";
+            #[cfg(not(feature = "full"))]
+            {
+                log("error", "tls", "tls listener requires full feature", "");
+                broker
+                    .metrics
+                    .connections_active
+                    .fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+        } else {
+            tls::Conn::Plain(stream)
+        };
+    let https =
+        util::tls_enabled(&listener.tls) || util::mtls_required(&listener.tls, &listener.auth);
     match listener.protocol.as_str() {
         "kafka" => {
             let require_sasl = listener.auth == "sasl";
@@ -164,37 +162,16 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
         .fetch_sub(1, Ordering::Relaxed);
 }
 
-fn validate_cfg(cfg: &Config) -> std::io::Result<()> {
-    for listener in &cfg.listeners {
-        if listener.auth == "sasl" && cfg.sasl_users.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "listener {} has auth=sasl but [sasl_users] is empty",
-                    listener.name
-                ),
-            ));
-        }
-        if listener.auth == "sigv4" && cfg.access_keys.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "listener {} has auth=sigv4 but [access_keys] is empty",
-                    listener.name
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
+pub fn serve(mut cfg: Config) -> std::io::Result<Arc<Broker>> {
     obs::init_log();
     if !cfg.log_level.is_empty() {
         obs::set_log_level(&cfg.log_level);
     }
     install_signals();
-    validate_cfg(&cfg)?;
+    config::validate(&cfg).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    for note in config::restrict_admin_bind(&mut cfg) {
+        log("warn", "config", &note, "");
+    }
     let broker = Broker::open(cfg.clone())?;
     let mut bound = Vec::new();
     for listener in cfg.listeners.clone() {
@@ -218,6 +195,21 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
             for stream in tcp.incoming() {
                 match stream {
                     Ok(s) => {
+                        let max = b.live_cfg().max_connections.max(1) as u64;
+                        let prev = b.metrics.connections_active.fetch_add(1, Ordering::Relaxed);
+                        if prev >= max {
+                            b.metrics.connections_active.fetch_sub(1, Ordering::Relaxed);
+                            log(
+                                "warn",
+                                "net",
+                                &format!(
+                                    "listener {name} refused connection: max_connections={max}"
+                                ),
+                                "",
+                            );
+                            drop(s);
+                            continue;
+                        }
                         let current = b.listener_named(&name).unwrap_or_else(|| listener.clone());
                         let (bb, ll) = (b.clone(), current);
                         std::thread::spawn(move || handle_listener_conn(bb, ll, s));
@@ -240,7 +232,7 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
                         log(
                             "info",
                             "config",
-                            "SIGHUP: reloaded sasl_users, access_keys, admin_token, advertised_host, log_level, listener auth/certs/advertise",
+                            "SIGHUP: reloaded sasl_users, access_keys, admin_token, advertised_host, log_level, flush_bytes, max_connections, listener auth/certs/advertise",
                             "",
                         );
                         for n in notes {

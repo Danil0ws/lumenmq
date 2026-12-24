@@ -2,7 +2,7 @@
 name = "lumenmq"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 license = "MIT"
 description = "Lightweight append-only message broker with native, Kafka-subset, SQS and SNS compatibility"
 

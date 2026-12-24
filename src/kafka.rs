@@ -1,6 +1,8 @@
-//! Kafka wire-protocol subset (non-flexible versions + ApiVersions v3 flexible).
-//! Announced max versions are deliberately the last non-flexible ones so real
-//! clients negotiate down. Compression != NONE is rejected (documented).
+//! Kafka wire-protocol subset. Flexible versions: ApiVersions v3–v4, Metadata v9,
+//! Produce v9, Fetch v12, SaslAuthenticate v2. Incoming gzip/snappy/lz4 batches
+//! are decompressed; zstd is rejected. Fetch responses are currently rewritten as
+//! uncompressed RecordBatch v2. CreateTopics reads replication_factor and ignores
+//! it: this broker is single-replica and Metadata always advertises RF=1.
 use crate::broker::{Acl, Broker, ConsumerGroup, GroupMember, Txn};
 use crate::storage::Record;
 use crate::util::{crc32c, now_ms};
@@ -461,7 +463,9 @@ fn metadata_flexible(broker: &Arc<Broker>, body: &[u8], host: &str, port: i32) -
         requested = broker.topic_names();
     }
     for t in &requested {
-        let _ = broker.ensure_topic(t);
+        if let Err(e) = broker.ensure_topic(t) {
+            crate::obs::log("warn", "kafka", &format!("ensure_topic {t}: {e}"), "");
+        }
     }
     w.i32(0);
     w.compact_array_len(1);
@@ -798,7 +802,9 @@ pub fn handle_request(
                 requested = broker.topic_names();
             }
             for t in &requested {
-                let _ = broker.ensure_topic(t);
+                if let Err(e) = broker.ensure_topic(t) {
+                    crate::obs::log("warn", "kafka", &format!("ensure_topic {t}: {e}"), "");
+                }
             }
             if version >= 3 {
                 w.i32(0);
@@ -1339,6 +1345,7 @@ pub fn handle_request(
             for _ in 0..n.max(0) {
                 let name = r.string().unwrap_or_default();
                 let parts = r.i32();
+                // Single-replica broker: replication_factor is accepted and ignored.
                 let _repl = r.i16();
                 let an = r.i32();
                 for _ in 0..an.max(0) {
@@ -1533,7 +1540,8 @@ pub fn handle_request(
             }
         }
         25 => {
-            // AddOffsetsToTxn
+            // AddOffsetsToTxn: stub. Parses the request and returns error_code 0
+            // without recording offsets; durable txn state is not implemented.
             let _txn = r.string();
             let _pid = r.i64();
             let _epoch = r.i16();

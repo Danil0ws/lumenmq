@@ -506,6 +506,11 @@ impl PartitionLog {
             }
         }
     }
+    pub fn maybe_flush_bytes(&self, flush_bytes: u64) {
+        if flush_bytes > 0 && self.dirty.load(Ordering::Relaxed) >= flush_bytes {
+            self.sync();
+        }
+    }
     /// Retention: drop whole segments older than cutoff whose end offset < keep_from.
     pub fn gc(&mut self, max_bytes: u64, retention_ms: i64) -> usize {
         let mut removed = 0;

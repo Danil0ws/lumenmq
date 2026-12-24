@@ -42,6 +42,7 @@ pub struct Config {
     pub retention_ms: i64,
     pub retention_bytes: u64,
     pub max_pending_bytes: u64,
+    pub max_connections: usize,
     pub fsync_on_produce: bool,
     pub admin_token: String,
     pub listeners: Vec<Listener>,
@@ -69,6 +70,7 @@ impl Default for Config {
             retention_ms: 7 * 24 * 3600 * 1000,
             retention_bytes: 0,
             max_pending_bytes: 64 * 1024 * 1024,
+            max_connections: 1024,
             fsync_on_produce: false,
             admin_token: String::new(),
             region: "us-east-1".into(),
@@ -177,6 +179,8 @@ pub fn parse(text: &str) -> Config {
             "max_pending_bytes" => {
                 cfg.max_pending_bytes = val.parse().unwrap_or(cfg.max_pending_bytes)
             }
+            "max_connections" => cfg.max_connections = val.parse().unwrap_or(cfg.max_connections),
+            "flush_bytes" => cfg.flush_bytes = val.parse().unwrap_or(cfg.flush_bytes),
             "fsync_on_produce" => cfg.fsync_on_produce = val == "true",
             "admin_token" | "token" => cfg.admin_token = val,
             "region" => cfg.region = val,
@@ -199,12 +203,102 @@ pub fn parse(text: &str) -> Config {
     }
     cfg
 }
-pub fn load(path: &str) -> Config {
-    let mut cfg = std::fs::read_to_string(path)
-        .map(|t| parse(&t))
-        .unwrap_or_default();
+pub fn load(path: &str) -> Result<Config, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read config {path}: {e}"))?;
+    let mut cfg = parse(&text);
     cfg.config_path = path.to_string();
-    cfg
+    Ok(cfg)
+}
+fn secret_placeholder(label: &str, value: &str) -> Option<String> {
+    if crate::util::is_placeholder_secret(value) {
+        Some(format!("{label} still has a CHANGE_ME placeholder"))
+    } else {
+        None
+    }
+}
+/// Startup checks: placeholders, native exposure, mTLS prerequisites, TLS material.
+pub fn validate(cfg: &Config) -> Result<(), String> {
+    if let Some(e) = secret_placeholder("admin_token", &cfg.admin_token) {
+        return Err(e);
+    }
+    for (k, v) in &cfg.sasl_users {
+        if let Some(e) = secret_placeholder(&format!("sasl_users.{k}"), v) {
+            return Err(e);
+        }
+    }
+    for (k, v) in &cfg.access_keys {
+        if let Some(e) = secret_placeholder(&format!("access_keys.{k}"), v) {
+            return Err(e);
+        }
+    }
+    for listener in &cfg.listeners {
+        if listener.auth == "sasl" && cfg.sasl_users.is_empty() {
+            return Err(format!(
+                "listener {} has auth=sasl but [sasl_users] is empty",
+                listener.name
+            ));
+        }
+        if listener.auth == "sigv4" && cfg.access_keys.is_empty() {
+            return Err(format!(
+                "listener {} has auth=sigv4 but [access_keys] is empty",
+                listener.name
+            ));
+        }
+        let (host, _) = crate::util::split_host_port(&listener.bind, 0);
+        if listener.protocol == "lumen"
+            && !crate::util::is_loopback_host(&host)
+            && (listener.auth.is_empty() || listener.auth == "none")
+        {
+            return Err(format!(
+                "listener {} native protocol cannot bind {host} without authentication; keep it on loopback",
+                listener.name
+            ));
+        }
+        let tls_on = crate::util::tls_enabled(&listener.tls);
+        if crate::util::mtls_required(&listener.tls, &listener.auth) {
+            if !tls_on {
+                return Err(format!(
+                    "listener {} auth=mtls requires tls=tls, tls=on or tls=mtls",
+                    listener.name
+                ));
+            }
+            if listener.client_ca.is_empty() {
+                return Err(format!(
+                    "listener {} mTLS requires client_ca",
+                    listener.name
+                ));
+            }
+        }
+        if tls_on && (listener.cert.is_empty() || listener.key.is_empty()) {
+            return Err(format!(
+                "listener {} tls={} requires cert and key",
+                listener.name, listener.tls
+            ));
+        }
+    }
+    Ok(())
+}
+/// Empty admin_token cannot protect a public admin bind: force loopback.
+pub fn restrict_admin_bind(cfg: &mut Config) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !cfg.admin_token.is_empty() {
+        return notes;
+    }
+    for listener in &mut cfg.listeners {
+        if listener.protocol != "http" {
+            continue;
+        }
+        let (host, port) = crate::util::split_host_port(&listener.bind, 9090);
+        if !crate::util::is_loopback_host(&host) {
+            listener.bind = format!("127.0.0.1:{port}");
+            notes.push(format!(
+                "listener {} admin_token empty; bind forced to {}",
+                listener.name, listener.bind
+            ));
+        }
+    }
+    notes
 }
 /// Settings that SIGHUP may replace without rebinding sockets or reopening storage.
 pub fn apply_reload(current: &mut Config, incoming: &Config) -> Vec<String> {
@@ -213,6 +307,8 @@ pub fn apply_reload(current: &mut Config, incoming: &Config) -> Vec<String> {
     current.access_keys = incoming.access_keys.clone();
     current.admin_token = incoming.admin_token.clone();
     current.advertised_host = incoming.advertised_host.clone();
+    current.flush_bytes = incoming.flush_bytes;
+    current.max_connections = incoming.max_connections;
     if !incoming.log_level.is_empty() {
         current.log_level = incoming.log_level.clone();
     }
@@ -308,5 +404,63 @@ mod tests {
             .iter()
             .all(|l| l.bind.starts_with("127.0.0.1:")));
         assert!(local.listeners.iter().all(|l| l.auth == "none"));
+        let kafka = c.listeners.iter().find(|l| l.protocol == "kafka").unwrap();
+        assert!(crate::util::tls_enabled(&kafka.tls), "{}", kafka.tls);
+        assert!(!kafka.cert.is_empty() && !kafka.key.is_empty());
+        let aws = c
+            .listeners
+            .iter()
+            .find(|l| l.protocol == "aws-http")
+            .unwrap();
+        assert!(crate::util::tls_enabled(&aws.tls), "{}", aws.tls);
+        let native = c.listeners.iter().find(|l| l.protocol == "lumen").unwrap();
+        assert!(native.bind.starts_with("127.0.0.1:"), "{}", native.bind);
+    }
+    #[test]
+    fn parse_flush_bytes_and_max_connections() {
+        let c = parse("flush_bytes=4096\nmax_connections=8\n");
+        assert_eq!(c.flush_bytes, 4096);
+        assert_eq!(c.max_connections, 8);
+    }
+    #[test]
+    fn validate_rejects_change_me_and_public_native() {
+        let mut c = parse(
+            "admin_token=\"CHANGE_ME_ADMIN\"\n[[listeners]]\nname=\"k\"\nbind=\"127.0.0.1:9093\"\nprotocol=\"kafka\"\nauth=\"sasl\"\n[sasl_users]\nalice=\"pw\"\n",
+        );
+        assert!(validate(&c).unwrap_err().contains("CHANGE_ME"));
+        c = parse(
+            "[[listeners]]\nname=\"native\"\nbind=\"0.0.0.0:9092\"\nprotocol=\"lumen\"\nauth=\"none\"\n",
+        );
+        assert!(validate(&c).unwrap_err().contains("loopback"));
+        c.listeners[0].bind = "127.0.0.1:9092".into();
+        assert!(validate(&c).is_ok());
+        let staging = parse(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.staging.toml"))
+                .unwrap(),
+        );
+        assert!(validate(&staging).unwrap_err().contains("CHANGE_ME"));
+    }
+    #[test]
+    fn auth_mtls_requires_tls_and_client_ca() {
+        let mut c = parse(
+            "[[listeners]]\nname=\"k\"\nbind=\"127.0.0.1:9093\"\nprotocol=\"kafka\"\ntls=\"off\"\nauth=\"mtls\"\n",
+        );
+        assert!(validate(&c).unwrap_err().contains("auth=mtls"));
+        c.listeners[0].tls = "tls".into();
+        assert!(validate(&c).unwrap_err().contains("client_ca"));
+        c.listeners[0].client_ca = "ca.crt".into();
+        c.listeners[0].cert = "server.crt".into();
+        c.listeners[0].key = "server.key".into();
+        assert!(validate(&c).is_ok());
+        c.listeners[0].tls = "on".into();
+        assert!(validate(&c).is_ok());
+    }
+    #[test]
+    fn empty_admin_token_forces_loopback() {
+        let mut c =
+            parse("[[listeners]]\nname=\"admin\"\nbind=\"0.0.0.0:9090\"\nprotocol=\"http\"\n");
+        let notes = restrict_admin_bind(&mut c);
+        assert_eq!(c.listeners[0].bind, "127.0.0.1:9090");
+        assert!(!notes.is_empty());
     }
 }

@@ -267,10 +267,12 @@ impl Broker {
         v.sort();
         v
     }
-    pub fn ensure_topic(&self, name: &str) -> Arc<Topic> {
+    pub fn ensure_topic(&self, name: &str) -> Result<Arc<Topic>, String> {
         let clean = name.replace('/', "_");
-        self.topic(&clean)
-            .unwrap_or_else(|| self.create_topic(&clean, 1).expect("create topic"))
+        if let Some(t) = self.topic(&clean) {
+            return Ok(t);
+        }
+        self.create_topic(&clean, 1)
     }
 
     pub fn produce(
@@ -281,7 +283,7 @@ impl Broker {
         value: Vec<u8>,
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<(i32, i64), String> {
-        let t = self.ensure_topic(topic);
+        let t = self.ensure_topic(topic)?;
         let p = if partition >= 0 {
             partition as usize % t.partitions.len()
         } else if !key.is_empty() {
@@ -306,7 +308,7 @@ impl Broker {
         log.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
         let r = log.append(key, value, headers);
         log.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        match r {
+        let produced = match r {
             Ok(off) => {
                 self.metrics
                     .produce_messages
@@ -329,7 +331,18 @@ impl Broker {
                 self.metrics.produce_errors.fetch_add(1, Ordering::Relaxed);
                 Err(e.to_string())
             }
+        };
+        drop(log);
+        if produced.is_ok() {
+            let flush_bytes = self.live_cfg().flush_bytes;
+            if flush_bytes > 0 {
+                t.partitions[p]
+                    .lock()
+                    .unwrap()
+                    .maybe_flush_bytes(flush_bytes);
+            }
         }
+        produced
     }
     pub fn fetch(
         &self,
@@ -525,6 +538,7 @@ impl Broker {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let mut incoming = crate::config::parse(&text);
         incoming.config_path = path;
+        crate::config::validate(&incoming)?;
         let mut live = self.live.write().unwrap();
         let notes = crate::config::apply_reload(&mut live, &incoming);
         if !live.log_level.is_empty() {

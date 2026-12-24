@@ -47,11 +47,34 @@ fn http(port: u16, body: &str) -> String {
     resp
 }
 fn http_get(port: u16, path: &str) -> String {
+    http_get_token(port, path, None)
+}
+fn http_get_token(port: u16, path: &str, token: Option<&str>) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    match token {
+        Some(t) => write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Admin-Token: {t}\r\n\r\n"
+        )
+        .unwrap(),
+        None => write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap(),
+    }
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     resp
+}
+fn native_ping(stream: &mut TcpStream) {
+    let header = b"PING\n";
+    stream
+        .write_all(&(header.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(header).unwrap();
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).unwrap();
+    let n = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; n];
+    stream.read_exact(&mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf).contains("pong"));
 }
 
 #[test]
@@ -575,11 +598,295 @@ fn packaging_files_exist() {
         assert!(p.is_file(), "missing {rel}");
     }
     let docker = std::fs::read_to_string(std::path::Path::new(root).join("Dockerfile")).unwrap();
-    assert!(docker.contains("config.staging.toml"));
+    assert!(!docker.contains("COPY config.staging.toml"));
+    assert!(docker.contains("/etc/lumenmq/config.toml"));
     assert!(docker.contains("SIGTERM"));
     let unit =
         std::fs::read_to_string(std::path::Path::new(root).join("packaging/lumenmq.service"))
             .unwrap();
     assert!(unit.contains("ExecReload="));
     assert!(unit.contains("KillSignal=SIGTERM"));
+}
+
+#[test]
+fn start_refuses_change_me_placeholder() {
+    let dir = std::env::temp_dir().join(format!("lumenmq-changeme-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "data_dir = \"{}\"\nadmin_token = \"CHANGE_ME_ADMIN\"\n[[listeners]]\nname = \"admin\"\nbind = \"127.0.0.1:19790\"\nprotocol = \"http\"\n",
+            dir.join("data").display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lumenmq"))
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("CHANGE_ME"), "{text}");
+}
+
+#[test]
+fn admin_metrics_and_debug_require_token() {
+    let mut cfg = temp_cfg("admin-token");
+    cfg.listeners = vec![Listener {
+        name: "admin".into(),
+        bind: "127.0.0.1:19791".into(),
+        protocol: "http".into(),
+        ..Default::default()
+    }];
+    cfg.admin_token = "hardening-admin".into();
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(http_get(19791, "/healthz").contains("ok"));
+    for path in ["/metrics", "/debug/threads", "/debug/vars"] {
+        let denied = http_get(19791, path);
+        assert!(denied.contains("401"), "{path} {denied}");
+        let allowed = http_get_token(19791, path, Some("hardening-admin"));
+        assert!(allowed.contains("200"), "{path} {allowed}");
+    }
+}
+
+#[test]
+fn ensure_topic_returns_error_without_panic() {
+    let cfg = temp_cfg("ensure-fail");
+    let dir = cfg.data_dir.clone();
+    let broker = Broker::open(cfg).unwrap();
+    let topics = std::path::Path::new(&dir).join("topics");
+    std::fs::remove_dir_all(&topics).unwrap();
+    std::fs::write(&topics, b"not-a-directory").unwrap();
+    let err = match broker.ensure_topic("disk-fail") {
+        Ok(_) => panic!("ensure_topic should fail when topics path is a file"),
+        Err(e) => e,
+    };
+    assert!(!err.is_empty(), "{err}");
+    let produce_err = broker
+        .produce("disk-fail", 0, b"k".to_vec(), b"v".to_vec(), vec![])
+        .unwrap_err();
+    assert!(!produce_err.is_empty(), "{produce_err}");
+}
+
+#[test]
+fn accept_enforces_max_connections() {
+    let mut cfg = temp_cfg("max-conn");
+    cfg.max_connections = 1;
+    cfg.listeners = vec![Listener {
+        name: "native".into(),
+        bind: "127.0.0.1:19792".into(),
+        protocol: "lumen".into(),
+        ..Default::default()
+    }];
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut held = TcpStream::connect("127.0.0.1:19792").unwrap();
+    native_ping(&mut held);
+    let mut second = TcpStream::connect("127.0.0.1:19792").unwrap();
+    second
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    let n = second.read(&mut buf).unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "second connection should be closed at max_connections"
+    );
+}
+
+#[cfg(feature = "full")]
+#[test]
+fn auth_mtls_requires_client_certificate() {
+    let dir = std::env::temp_dir().join(format!("lumenmq-mtls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_string_lossy().into_owned();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        &format!("{d}/ca.key"),
+        "-out",
+        &format!("{d}/ca.crt"),
+        "-days",
+        "2",
+        "-subj",
+        "/CN=LumenCA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+    ]);
+    std::fs::write(format!("{d}/server.ext"), "subjectAltName=DNS:localhost\n").unwrap();
+    std::fs::write(
+        format!("{d}/client.ext"),
+        "subjectAltName=DNS:client\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+    run(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        &format!("{d}/server.key"),
+        "-out",
+        &format!("{d}/server.csr"),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        &format!("{d}/server.csr"),
+        "-CA",
+        &format!("{d}/ca.crt"),
+        "-CAkey",
+        &format!("{d}/ca.key"),
+        "-CAcreateserial",
+        "-out",
+        &format!("{d}/server.crt"),
+        "-days",
+        "2",
+        "-extfile",
+        &format!("{d}/server.ext"),
+    ]);
+    run(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        &format!("{d}/client.key"),
+        "-out",
+        &format!("{d}/client.csr"),
+        "-subj",
+        "/CN=client",
+    ]);
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        &format!("{d}/client.csr"),
+        "-CA",
+        &format!("{d}/ca.crt"),
+        "-CAkey",
+        &format!("{d}/ca.key"),
+        "-CAcreateserial",
+        "-out",
+        &format!("{d}/client.crt"),
+        "-days",
+        "2",
+        "-extfile",
+        &format!("{d}/client.ext"),
+    ]);
+
+    let mut missing = temp_cfg("mtls-missing");
+    missing.listeners = vec![Listener {
+        name: "admin".into(),
+        bind: "127.0.0.1:19793".into(),
+        protocol: "http".into(),
+        tls: "tls".into(),
+        auth: "mtls".into(),
+        cert: format!("{d}/server.crt"),
+        key: format!("{d}/server.key"),
+        ..Default::default()
+    }];
+    assert!(lumenmq::serve(missing).is_err());
+
+    let mut cfg = temp_cfg("mtls-auth");
+    cfg.listeners = vec![Listener {
+        name: "admin".into(),
+        bind: "127.0.0.1:19794".into(),
+        protocol: "http".into(),
+        tls: "tls".into(),
+        auth: "mtls".into(),
+        cert: format!("{d}/server.crt"),
+        key: format!("{d}/server.key"),
+        client_ca: format!("{d}/ca.crt"),
+        ..Default::default()
+    }];
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let no_cert = std::process::Command::new("timeout")
+        .args([
+            "5",
+            "openssl",
+            "s_client",
+            "-connect",
+            "127.0.0.1:19794",
+            "-servername",
+            "localhost",
+            "-CAfile",
+            &format!("{d}/ca.crt"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let no_cert_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&no_cert.stdout),
+        String::from_utf8_lossy(&no_cert.stderr)
+    );
+    assert!(
+        !no_cert_text.contains("HTTP/1.1 200") && !no_cert_text.contains("\nok\n"),
+        "client without cert must not reach admin: {no_cert_text}"
+    );
+
+    let mut child = std::process::Command::new("timeout")
+        .args([
+            "5",
+            "openssl",
+            "s_client",
+            "-connect",
+            "127.0.0.1:19794",
+            "-servername",
+            "localhost",
+            "-CAfile",
+            &format!("{d}/ca.crt"),
+            "-cert",
+            &format!("{d}/client.crt"),
+            "-key",
+            &format!("{d}/client.key"),
+            "-quiet",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("ok"), "{text}");
 }

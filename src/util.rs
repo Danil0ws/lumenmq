@@ -117,6 +117,18 @@ pub fn split_host_port(addr: &str, default_port: i32) -> (String, i32) {
 pub fn is_unspecified_host(host: &str) -> bool {
     matches!(host, "0.0.0.0" | "::" | "[::]" | "")
 }
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost")
+}
+pub fn is_placeholder_secret(value: &str) -> bool {
+    value.to_ascii_uppercase().contains("CHANGE_ME")
+}
+pub fn tls_enabled(mode: &str) -> bool {
+    matches!(mode, "tls" | "mtls" | "on")
+}
+pub fn mtls_required(tls: &str, auth: &str) -> bool {
+    tls == "mtls" || auth == "mtls"
+}
 /// Host advertised to clients: listener `advertise`, else bind host when it is
 /// not unspecified, else global `advertised_host`, else the machine hostname.
 pub fn advertised_host(

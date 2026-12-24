@@ -22,7 +22,13 @@ fn main() {
         }
         i += 1;
     }
-    let cfg = lumenmq::config::load(&config_path);
+    let cfg = match lumenmq::config::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     match lumenmq::serve(cfg) {
         Ok(broker) => {
             eprintln!(

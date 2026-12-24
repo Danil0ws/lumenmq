@@ -28,3 +28,80 @@ jobs:
       - run: python tests-real/test_tls.py
       - run: python tests-real/test_homologacao.py
       - run: python tests-real/bench_1k.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t lumenmq:ci .
+      - name: image refuses to start without a mounted config
+        run: |
+          set +e
+          docker run --rm lumenmq:ci > /tmp/lumenmq-noconfig.log 2>&1
+          status=$?
+          set -e
+          test "$status" -ne 0
+          grep -E "cannot read config|fatal" /tmp/lumenmq-noconfig.log
+      - name: image serves /healthz with a valid mounted config
+        run: |
+          mkdir -p /tmp/lumenmq-ci/tls
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/lumenmq-ci/tls/server.key \
+            -out /tmp/lumenmq-ci/tls/server.cert \
+            -days 2 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost"
+          chmod 644 /tmp/lumenmq-ci/tls/server.key /tmp/lumenmq-ci/tls/server.cert
+          cat > /tmp/lumenmq-ci/config.toml <<'EOF'
+          data_dir = "/var/lib/lumenmq"
+          admin_token = "ci-admin-token"
+          advertised_host = "127.0.0.1"
+          [[listeners]]
+          name = "native"
+          bind = "127.0.0.1:9092"
+          protocol = "lumen"
+          tls = "off"
+          auth = "none"
+          [[listeners]]
+          name = "kafka"
+          bind = "0.0.0.0:9093"
+          protocol = "kafka"
+          tls = "on"
+          auth = "sasl"
+          cert = "/etc/lumenmq/tls/server.cert"
+          key = "/etc/lumenmq/tls/server.key"
+          [[listeners]]
+          name = "aws"
+          bind = "0.0.0.0:8443"
+          protocol = "aws-http"
+          tls = "on"
+          auth = "sigv4"
+          cert = "/etc/lumenmq/tls/server.cert"
+          key = "/etc/lumenmq/tls/server.key"
+          [[listeners]]
+          name = "admin"
+          bind = "0.0.0.0:9090"
+          protocol = "http"
+          tls = "off"
+          auth = "none"
+          [sasl_users]
+          lumen = "ci-sasl-secret"
+          [access_keys]
+          AKIDCI = "ci-aws-secret"
+          EOF
+          chmod 644 /tmp/lumenmq-ci/config.toml
+          docker run -d --name lumenmq-ci \
+            -p 19090:9090 \
+            -v /tmp/lumenmq-ci/config.toml:/etc/lumenmq/config.toml:ro \
+            -v /tmp/lumenmq-ci/tls:/etc/lumenmq/tls:ro \
+            lumenmq:ci
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:19090/healthz | grep -q ok; then
+              docker rm -f lumenmq-ci
+              exit 0
+            fi
+            sleep 0.25
+          done
+          docker logs lumenmq-ci || true
+          docker rm -f lumenmq-ci || true
+          exit 1
+

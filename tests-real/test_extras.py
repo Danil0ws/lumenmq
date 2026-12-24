@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extra real-client checks: compression, SCRAM, txn, ACL, cooperative, restart, SMTP/OTLP, Raft, sendfile."""
+"""Extra real-client checks: compression, SCRAM, txn, ACL, sticky assignor, restart, SMTP/OTLP, Raft, sendfile."""
 import os, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -1,11 +1,14 @@
 # Staging / homologação: bind beyond localhost and require authentication.
 # Replace every CHANGE_ME secret and set advertised_host to a name clients can reach.
+# Startup refuses CHANGE_ME placeholders. Native protocol stays on loopback.
 # Local development and cargo/tests-real keep using config.toml (localhost, auth off).
 
 data_dir = "/var/lib/lumenmq"
 workers = 4
 segment_bytes = 67108864
 flush_interval_ms = 100
+flush_bytes = 1048576
+max_connections = 1024
 retention_ms = 604800000
 max_pending_bytes = 67108864
 fsync_on_produce = false
@@ -20,24 +23,28 @@ bind = "127.0.0.1:9092"
 protocol = "lumen"
 tls = "off"
 auth = "none"
-# Native protocol has no SASL/SigV4; keep it on loopback.
+# Native protocol has no SASL/SigV4; keep it on loopback. Startup refuses a
+# non-loopback native bind while auth is none.
 
 [[listeners]]
 name = "kafka"
 bind = "0.0.0.0:9093"
 protocol = "kafka"
-tls = "off"
+tls = "on"
 auth = "sasl"
+cert = "/etc/lumenmq/tls/server.cert"
+key = "/etc/lumenmq/tls/server.key"
 advertise = "lumenmq.staging.example:9093"
 
 [[listeners]]
 name = "aws"
 bind = "0.0.0.0:8443"
 protocol = "aws-http"
-tls = "off"
+tls = "on"
 auth = "sigv4"
+cert = "/etc/lumenmq/tls/server.cert"
+key = "/etc/lumenmq/tls/server.key"
 advertise = "lumenmq.staging.example:8443"
-# Prefer tls = "tls", cert = "/etc/lumenmq/server.cert", key = "/etc/lumenmq/server.key"
 
 [[listeners]]
 name = "admin"
@@ -45,7 +52,9 @@ bind = "0.0.0.0:9090"
 protocol = "http"
 tls = "off"
 auth = "none"
-# /healthz and /readyz stay reachable for probes; /debug/vars requires admin_token.
+# /healthz and /readyz stay reachable for probes.
+# /metrics, /debug/threads and /debug/vars require X-Admin-Token when admin_token is set.
+# An empty admin_token forces this listener onto 127.0.0.1.
 
 [access_keys]
 AKIDSTAGING = "CHANGE_ME_SECRET"
