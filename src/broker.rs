@@ -13,6 +13,12 @@ pub struct Topic {
     pub name: String,
     pub partitions: Vec<Mutex<PartitionLog>>,
 }
+#[derive(Clone, Debug)]
+pub struct SqsAttr {
+    pub name: String,
+    pub data_type: String,
+    pub value: String,
+}
 #[derive(Clone)]
 pub struct SqsMessage {
     pub id: String,
@@ -21,7 +27,7 @@ pub struct SqsMessage {
     pub visible_at: i64,
     pub receive_count: u32,
     pub group: String,
-    pub attrs: Vec<(String, String)>,
+    pub attrs: Vec<SqsAttr>,
 }
 pub struct SqsQueue {
     pub name: String,
@@ -74,6 +80,17 @@ pub struct Txn {
     pub epoch: i16,
     pub state: String,
     pub partitions: Vec<(String, i32)>,
+    pub groups: Vec<String>,
+    pub pending_offsets: Vec<(String, String, i32, i64)>,
+}
+#[derive(Clone, Debug)]
+pub struct RaftEntry {
+    pub index: u64,
+    pub term: u64,
+    pub topic: String,
+    pub partition: i32,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
 }
 #[derive(Clone, Debug)]
 pub struct RaftState {
@@ -81,8 +98,11 @@ pub struct RaftState {
     pub voted_for: i64,
     pub leader: i64,
     pub commit_index: u64,
+    pub applied: u64,
     pub last_heartbeat_ms: i64,
     pub log_len: u64,
+    pub log: Vec<RaftEntry>,
+    pub next_index: std::collections::HashMap<String, u64>,
 }
 impl Default for RaftState {
     fn default() -> Self {
@@ -91,8 +111,11 @@ impl Default for RaftState {
             voted_for: -1,
             leader: -1,
             commit_index: 0,
+            applied: 0,
             last_heartbeat_ms: 0,
             log_len: 0,
+            log: Vec::new(),
+            next_index: std::collections::HashMap::new(),
         }
     }
 }
@@ -150,6 +173,8 @@ impl Broker {
         b.load_sns();
         b.load_sqs();
         b.load_acls();
+        b.load_txns();
+        b.load_raft();
         Ok(b)
     }
     fn meta_path(&self) -> PathBuf {
@@ -292,13 +317,10 @@ impl Broker {
             (now_ms() as usize) % t.partitions.len()
         };
         let bytes = (key.len() + value.len()) as u64;
-        let replicate =
-            !self.cfg.raft_peers.is_empty() && !headers.iter().any(|(k, _)| k == "raft");
-        let (rk, rv) = if replicate {
-            (key.clone(), value.clone())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let raft_apply = headers.iter().any(|(k, _)| k == "raft");
+        if !self.cfg.raft_peers.is_empty() && !raft_apply {
+            return crate::raft::client_produce(self, topic, p as i32, key, value);
+        }
         let started = now_ms();
         let mut log = t.partitions[p].lock().unwrap();
         if log.pending_bytes.load(Ordering::Relaxed) + bytes > self.cfg.max_pending_bytes {
@@ -320,10 +342,6 @@ impl Broker {
                     &self.metrics.produce_lat_buckets,
                     (now_ms() - started).max(0) as u64,
                 );
-                if replicate {
-                    // Best-effort synchronous replication to followers (Raft subset).
-                    crate::raft::replicate_broker(self, topic, p as i32, &rk, &rv);
-                }
                 self.add_span("produce", "");
                 Ok((p as i32, off))
             }
@@ -624,6 +642,192 @@ impl Broker {
             let _ = fs::rename(&tmp, self.data_dir.join("acls.tsv"));
         }
     }
+    pub fn acl_allows(
+        &self,
+        principal: &str,
+        resource_type: i8,
+        resource: &str,
+        operation: i8,
+    ) -> bool {
+        let cfg = self.live_cfg();
+        if !cfg.acl_enforce {
+            return true;
+        }
+        let user = principal.strip_prefix("User:").unwrap_or(principal);
+        if user.is_empty() {
+            return false;
+        }
+        if cfg
+            .super_users
+            .iter()
+            .any(|s| s == principal || s == user || s.strip_prefix("User:") == Some(user))
+        {
+            return true;
+        }
+        let want = if principal.starts_with("User:") {
+            principal.to_string()
+        } else {
+            format!("User:{principal}")
+        };
+        let acls = self.acls.lock().unwrap();
+        let matches = |a: &Acl| {
+            (a.principal == want || a.principal == "User:*" || a.principal == "*")
+                && (a.resource_type == resource_type || a.resource_type == 1)
+                && (a.resource_name == resource || a.resource_name == "*")
+                && (a.operation == operation || a.operation == 2)
+                && (a.host == "*" || a.host.is_empty())
+        };
+        if acls.iter().any(|a| a.permission == 2 && matches(a)) {
+            return false;
+        }
+        acls.iter().any(|a| a.permission == 3 && matches(a))
+    }
+    pub fn save_txns(&self) {
+        let mut s = String::new();
+        for t in self.txns.lock().unwrap().values() {
+            s += &format!(
+                "TXN\t{}\t{}\t{}\t{}\n",
+                t.id, t.producer_id, t.epoch, t.state
+            );
+            for (topic, part) in &t.partitions {
+                s += &format!("PART\t{}\t{}\t{}\n", t.id, topic, part);
+            }
+            for g in &t.groups {
+                s += &format!("GROUP\t{}\t{}\n", t.id, g);
+            }
+            for (g, topic, part, off) in &t.pending_offsets {
+                s += &format!("OFF\t{}\t{}\t{}\t{}\t{}\n", t.id, g, topic, part, off);
+            }
+        }
+        for (pid, epoch) in self.committed_pids.lock().unwrap().iter() {
+            s += &format!("COMMIT\t{pid}\t{epoch}\n");
+        }
+        for (pid, epoch) in self.aborted_pids.lock().unwrap().iter() {
+            s += &format!("ABORT\t{pid}\t{epoch}\n");
+        }
+        for ((pid, topic, part), (seq, off)) in self.producer_seq.lock().unwrap().iter() {
+            s += &format!("SEQ\t{pid}\t{topic}\t{part}\t{seq}\t{off}\n");
+        }
+        let tmp = self.data_dir.join("txns.tsv.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, self.data_dir.join("txns.tsv"));
+        }
+    }
+    fn load_txns(&self) {
+        let Ok(text) = fs::read_to_string(self.data_dir.join("txns.tsv")) else {
+            return;
+        };
+        for line in text.lines() {
+            let p: Vec<&str> = line.split('\t').collect();
+            match p.first().copied().unwrap_or("") {
+                "TXN" if p.len() == 5 => {
+                    let id = p[1].to_string();
+                    let pid = p[2].parse().unwrap_or(0);
+                    self.txn_by_pid.lock().unwrap().insert(pid, id.clone());
+                    self.txns.lock().unwrap().insert(
+                        id.clone(),
+                        Txn {
+                            id,
+                            producer_id: pid,
+                            epoch: p[3].parse().unwrap_or(0),
+                            state: p[4].into(),
+                            partitions: vec![],
+                            groups: vec![],
+                            pending_offsets: vec![],
+                        },
+                    );
+                }
+                "PART" if p.len() == 4 => {
+                    if let Some(t) = self.txns.lock().unwrap().get_mut(p[1]) {
+                        t.partitions.push((p[2].into(), p[3].parse().unwrap_or(0)));
+                    }
+                }
+                "GROUP" if p.len() == 3 => {
+                    if let Some(t) = self.txns.lock().unwrap().get_mut(p[1]) {
+                        t.groups.push(p[2].into());
+                    }
+                }
+                "OFF" if p.len() == 6 => {
+                    if let Some(t) = self.txns.lock().unwrap().get_mut(p[1]) {
+                        t.pending_offsets.push((
+                            p[2].into(),
+                            p[3].into(),
+                            p[4].parse().unwrap_or(0),
+                            p[5].parse().unwrap_or(0),
+                        ));
+                    }
+                }
+                "COMMIT" if p.len() == 3 => {
+                    self.committed_pids
+                        .lock()
+                        .unwrap()
+                        .insert((p[1].parse().unwrap_or(0), p[2].parse().unwrap_or(0)));
+                }
+                "ABORT" if p.len() == 3 => {
+                    self.aborted_pids
+                        .lock()
+                        .unwrap()
+                        .insert((p[1].parse().unwrap_or(0), p[2].parse().unwrap_or(0)));
+                }
+                "SEQ" if p.len() == 6 => {
+                    self.producer_seq.lock().unwrap().insert(
+                        (
+                            p[1].parse().unwrap_or(0),
+                            p[2].into(),
+                            p[3].parse().unwrap_or(0),
+                        ),
+                        (p[4].parse().unwrap_or(0), p[5].parse().unwrap_or(0)),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    pub fn finish_txn(&self, txn_id: &str, epoch: i16, commit: bool) {
+        let snapshot = self.txns.lock().unwrap().get(txn_id).cloned();
+        let Some(txn) = snapshot else {
+            return;
+        };
+        let marker = if commit { "commit" } else { "abort" };
+        for (topic, part) in &txn.partitions {
+            let _ = self.produce(
+                topic,
+                *part,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    (
+                        "__lumen_txn_pid".into(),
+                        format!("{}:{}", txn.producer_id, epoch).into_bytes(),
+                    ),
+                    ("__lumen_txn_marker".into(), marker.as_bytes().to_vec()),
+                ],
+            );
+        }
+        if commit {
+            self.committed_pids
+                .lock()
+                .unwrap()
+                .insert((txn.producer_id, epoch));
+            for (group, topic, part, off) in &txn.pending_offsets {
+                self.commit_offset(group, topic, *part, *off);
+            }
+        } else {
+            self.aborted_pids
+                .lock()
+                .unwrap()
+                .insert((txn.producer_id, epoch));
+        }
+        if let Some(t) = self.txns.lock().unwrap().get_mut(txn_id) {
+            t.state = if commit {
+                "committed".into()
+            } else {
+                "aborted".into()
+            };
+            t.pending_offsets.clear();
+        }
+        self.save_txns();
+    }
     fn load_acls(&self) {
         if let Ok(text) = fs::read_to_string(self.data_dir.join("acls.tsv")) {
             for line in text.lines() {
@@ -671,6 +875,16 @@ impl Broker {
                     m.receive_count,
                     enc(&m.group)
                 );
+                for a in &m.attrs {
+                    out += &format!(
+                        "A\t{}\t{}\t{}\t{}\t{}\n",
+                        enc(&q.name),
+                        enc(&m.id),
+                        enc(&a.name),
+                        enc(&a.data_type),
+                        enc(&a.value)
+                    );
+                }
             }
         }
         let tmp = self.data_dir.join("sqs.tsv.tmp");
@@ -726,9 +940,81 @@ impl Broker {
                             });
                         }
                     }
+                    Some("A") if p.len() == 6 => {
+                        let qn = dec(p[1]);
+                        let id = dec(p[2]);
+                        if let Some(q) = queues.get_mut(&qn) {
+                            if let Some(m) = q.messages.iter_mut().rev().find(|m| m.id == id) {
+                                m.attrs.push(SqsAttr {
+                                    name: dec(p[3]),
+                                    data_type: dec(p[4]),
+                                    value: dec(p[5]),
+                                });
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+    }
+    pub fn save_raft(&self) {
+        let r = self.raft.lock().unwrap();
+        let state = format!(
+            "{}\t{}\t{}\t{}\n",
+            r.term, r.voted_for, r.commit_index, r.applied
+        );
+        let mut log = String::new();
+        for e in &r.log {
+            log += &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.index,
+                e.term,
+                e.topic,
+                e.partition,
+                crate::util::hex(&e.key),
+                crate::util::hex(&e.value)
+            );
+        }
+        drop(r);
+        let _ = fs::write(self.data_dir.join("raft.state"), state);
+        let tmp = self.data_dir.join("raft.log.tmp");
+        if fs::write(&tmp, log).is_ok() {
+            let _ = fs::rename(&tmp, self.data_dir.join("raft.log"));
+        }
+    }
+    fn load_raft(&self) {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect()
+        }
+        let mut r = self.raft.lock().unwrap();
+        if let Ok(text) = fs::read_to_string(self.data_dir.join("raft.state")) {
+            let p: Vec<&str> = text.trim().split('\t').collect();
+            if p.len() == 4 {
+                r.term = p[0].parse().unwrap_or(0);
+                r.voted_for = p[1].parse().unwrap_or(-1);
+                r.commit_index = p[2].parse().unwrap_or(0);
+                r.applied = p[3].parse().unwrap_or(0);
+            }
+        }
+        if let Ok(text) = fs::read_to_string(self.data_dir.join("raft.log")) {
+            for line in text.lines() {
+                let p: Vec<&str> = line.split('\t').collect();
+                if p.len() == 6 {
+                    r.log.push(RaftEntry {
+                        index: p[0].parse().unwrap_or(0),
+                        term: p[1].parse().unwrap_or(0),
+                        topic: p[2].into(),
+                        partition: p[3].parse().unwrap_or(0),
+                        key: unhex(p[4]),
+                        value: unhex(p[5]),
+                    });
+                }
+            }
+            r.log_len = r.log.last().map(|e| e.index).unwrap_or(0);
         }
     }
     pub fn add_span(&self, name: &str, trace_id: &str) {

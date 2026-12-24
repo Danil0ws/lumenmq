@@ -1,6 +1,6 @@
 //! Kafka wire-protocol subset. Flexible versions: ApiVersions v3–v4, Metadata v9,
-//! Produce v9, Fetch v12, SaslAuthenticate v2. Incoming gzip/snappy/lz4 batches
-//! are decompressed; zstd is rejected. Fetch responses are currently rewritten as
+//! Produce v9, Fetch v12, SaslAuthenticate v2. Incoming gzip/snappy/lz4/zstd batches
+//! are decompressed. Fetch responses are currently rewritten as
 //! uncompressed RecordBatch v2. CreateTopics reads replication_factor and ignores
 //! it: this broker is single-replica and Metadata always advertises RF=1.
 use crate::broker::{Acl, Broker, ConsumerGroup, GroupMember, Txn};
@@ -428,6 +428,15 @@ fn decode_record_batch_full(data: &[u8]) -> Result<Vec<BatchInfo>, i16> {
     Ok(out)
 }
 
+thread_local! {
+    static PRINCIPAL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+fn current_principal() -> String {
+    PRINCIPAL.with(|p| p.borrow().clone())
+}
+fn acl_ok(broker: &Arc<Broker>, resource_type: i8, resource: &str, operation: i8) -> bool {
+    broker.acl_allows(&current_principal(), resource_type, resource, operation)
+}
 fn error_response(api: i16, version: i16, code: i16) -> Vec<u8> {
     let mut w = Writer::default();
     match api {
@@ -447,6 +456,9 @@ fn error_response(api: i16, version: i16, code: i16) -> Vec<u8> {
 }
 
 fn metadata_flexible(broker: &Arc<Broker>, body: &[u8], host: &str, port: i32) -> Vec<u8> {
+    if !acl_ok(broker, 4, "kafka-cluster", 8) {
+        return error_response(3, 9, 31);
+    }
     let mut r = Reader::new(body);
     let mut w = Writer::default();
     let n = r.compact_len();
@@ -518,7 +530,11 @@ fn produce_flexible(broker: &Arc<Broker>, body: &[u8]) -> Vec<u8> {
             let partition = r.i32();
             let set = r.compact_bytes().unwrap_or_default();
             r.skip_tagged();
-            pres.push(produce_set(broker, &topic, partition, &set, txn.as_deref()));
+            if !acl_ok(broker, 2, &topic, 4) {
+                pres.push((partition, 29, -1));
+            } else {
+                pres.push(produce_set(broker, &topic, partition, &set, txn.as_deref()));
+            }
         }
         r.skip_tagged();
         results.push((topic, pres));
@@ -586,6 +602,7 @@ fn produce_set(
                                 first_off = off;
                             }
                         }
+                        Err(e) if e.contains("not leader") => err = 6,
                         Err(_) => err = 2,
                     }
                 }
@@ -594,6 +611,7 @@ fn produce_set(
                         (batch.producer_id, topic.to_string(), partition),
                         (batch.base_sequence, first_off),
                     );
+                    broker.save_txns();
                 }
             }
             (partition, err, base)
@@ -639,6 +657,9 @@ fn fetch_flexible(broker: &Arc<Broker>, body: &[u8]) -> Vec<u8> {
             });
         }
         r.skip_tagged();
+    }
+    if reqs.iter().any(|q| !acl_ok(broker, 2, &q.topic, 3)) {
+        return error_response(1, 12, 29);
     }
     let deadline = now_ms() + max_wait.clamp(0, 30000);
     let fetch_all = |broker: &Arc<Broker>| {
@@ -718,6 +739,9 @@ fn filter_txn(broker: &Arc<Broker>, recs: Vec<Record>, isolation: i8) -> Vec<Rec
                         it.next().and_then(|x| x.parse::<i16>().ok()).unwrap_or(0),
                     ))
                 });
+            if r.headers.iter().any(|(k, _)| k == "__lumen_txn_marker") {
+                return false;
+            }
             match pid {
                 None => true,
                 Some(pid) => {
@@ -732,7 +756,8 @@ fn filter_txn(broker: &Arc<Broker>, recs: Vec<Record>, isolation: i8) -> Vec<Rec
             }
         })
         .map(|mut r| {
-            r.headers.retain(|(k, _)| k != "__lumen_txn_pid");
+            r.headers
+                .retain(|(k, _)| k != "__lumen_txn_pid" && k != "__lumen_txn_marker");
             r
         })
         .collect()
@@ -791,6 +816,9 @@ pub fn handle_request(
         }
         3 => {
             // Metadata
+            if !acl_ok(broker, 4, "kafka-cluster", 8) {
+                return error_response(3, version, 31);
+            }
             let n = r.i32();
             let mut requested: Vec<String> = Vec::new();
             for _ in 0..n.max(0) {
@@ -868,13 +896,17 @@ pub fn handle_request(
                 for _ in 0..pn.max(0) {
                     let partition = r.i32();
                     let set = r.nullable_bytes().unwrap_or_default();
-                    pres.push(produce_set(
-                        broker,
-                        &topic,
-                        partition,
-                        &set,
-                        txn_id.as_deref(),
-                    ));
+                    if !acl_ok(broker, 2, &topic, 4) {
+                        pres.push((partition, 29, -1));
+                    } else {
+                        pres.push(produce_set(
+                            broker,
+                            &topic,
+                            partition,
+                            &set,
+                            txn_id.as_deref(),
+                        ));
+                    }
                 }
                 results.push((topic, pres));
             }
@@ -940,6 +972,9 @@ pub fn handle_request(
                         max_bytes,
                     });
                 }
+            }
+            if reqs.iter().any(|q| !acl_ok(broker, 2, &q.topic, 3)) {
+                return error_response(1, version, 29);
             }
             // Long-poll until min_bytes or max_wait.
             let deadline = now_ms() + max_wait.clamp(0, 30000);
@@ -1064,6 +1099,9 @@ pub fn handle_request(
         8 => {
             // OffsetCommit
             let group = r.string().unwrap_or_default();
+            if !acl_ok(broker, 3, &group, 3) {
+                return error_response(8, version, 30);
+            }
             if version >= 1 {
                 let _gen = r.i32();
                 let _member = r.string();
@@ -1165,8 +1203,13 @@ pub fn handle_request(
             w.i32(port);
         }
         11 => {
+            // JoinGroup ACL checked after group id is parsed below if needed.
+
             // JoinGroup
             let group = r.string().unwrap_or_default();
+            if !acl_ok(broker, 3, &group, 3) {
+                return error_response(11, version, 30);
+            }
             let _session = r.i32();
             if version >= 1 {
                 let _rebalance = r.i32();
@@ -1361,7 +1404,10 @@ pub fn handle_request(
                     let _ = r.string();
                 }
                 let existed = broker.topic(&name).is_some();
-                let err = if existed {
+                let err = if !acl_ok(broker, 2, &name, 5) && !acl_ok(broker, 4, "kafka-cluster", 5)
+                {
+                    29
+                } else if existed {
                     36
                 } else {
                     match broker.create_topic(&name, if parts > 0 { parts } else { 1 }) {
@@ -1490,6 +1536,8 @@ pub fn handle_request(
                                 epoch: 0,
                                 state: "ongoing".into(),
                                 partitions: vec![],
+                                groups: vec![],
+                                pending_offsets: vec![],
                             },
                         );
                         broker.txn_by_pid.lock().unwrap().insert(pid, id.clone());
@@ -1499,6 +1547,7 @@ pub fn handle_request(
                     (100000 + (now_ms() % 100000), 0)
                 }
             };
+            broker.save_txns();
             if version >= 1 {
                 w.i32(0);
             }
@@ -1521,11 +1570,14 @@ pub fn handle_request(
                     let part = r.i32();
                     parts.push(part);
                     if let Some(t) = broker.txns.lock().unwrap().get_mut(&txn_id) {
-                        t.partitions.push((topic.clone(), part));
+                        if !t.partitions.iter().any(|(n, p)| n == &topic && *p == part) {
+                            t.partitions.push((topic.clone(), part));
+                        }
                     }
                 }
                 out.push((topic, parts));
             }
+            broker.save_txns();
             if version >= 2 {
                 w.i32(0);
             }
@@ -1540,12 +1592,17 @@ pub fn handle_request(
             }
         }
         25 => {
-            // AddOffsetsToTxn: stub. Parses the request and returns error_code 0
-            // without recording offsets; durable txn state is not implemented.
-            let _txn = r.string();
+            // AddOffsetsToTxn: record the consumer group on the open transaction.
+            let txn_id = r.string().unwrap_or_default();
             let _pid = r.i64();
             let _epoch = r.i16();
-            let _group = r.string();
+            let group = r.string().unwrap_or_default();
+            if let Some(t) = broker.txns.lock().unwrap().get_mut(&txn_id) {
+                if !group.is_empty() && !t.groups.iter().any(|g| g == &group) {
+                    t.groups.push(group);
+                }
+            }
+            broker.save_txns();
             if version >= 2 {
                 w.i32(0);
             }
@@ -1557,26 +1614,7 @@ pub fn handle_request(
             let _pid = r.i64();
             let epoch = r.i16();
             let commit = r.i8() != 0;
-            let pid = broker
-                .txns
-                .lock()
-                .unwrap()
-                .get(&txn_id)
-                .map(|t| t.producer_id);
-            if let Some(pid) = pid {
-                if commit {
-                    broker.committed_pids.lock().unwrap().insert((pid, epoch));
-                } else {
-                    broker.aborted_pids.lock().unwrap().insert((pid, epoch));
-                }
-                if let Some(t) = broker.txns.lock().unwrap().get_mut(&txn_id) {
-                    t.state = if commit {
-                        "committed".into()
-                    } else {
-                        "aborted".into()
-                    };
-                }
-            }
+            broker.finish_txn(&txn_id, epoch, commit);
             if version >= 2 {
                 w.i32(0);
             }
@@ -1598,11 +1636,24 @@ pub fn handle_request(
                     let part = r.i32();
                     let off = r.i64();
                     let _meta = r.string();
-                    broker.commit_offset(&group, &topic, part, off);
+                    let mut stored = false;
+                    if let Some(txn) = _txn.as_deref() {
+                        if let Some(t) = broker.txns.lock().unwrap().get_mut(txn) {
+                            if t.state == "ongoing" {
+                                t.pending_offsets
+                                    .push((group.clone(), topic.clone(), part, off));
+                                stored = true;
+                            }
+                        }
+                    }
+                    if !stored {
+                        broker.commit_offset(&group, &topic, part, off);
+                    }
                     parts.push(part);
                 }
                 out.push((topic, parts));
             }
+            broker.save_txns();
             if version >= 2 {
                 w.i32(0);
             }
@@ -1685,6 +1736,9 @@ pub fn handle_request(
         }
         30 => {
             // CreateAcls v1
+            if !acl_ok(broker, 4, "kafka-cluster", 7) {
+                return error_response(30, version, 31);
+            }
             let n = r.i32();
             let mut count = 0;
             for _ in 0..n.max(0) {
@@ -1716,6 +1770,9 @@ pub fn handle_request(
         }
         29 => {
             // DescribeAcls v1 (filter fields; return all matching loosely)
+            if !acl_ok(broker, 4, "kafka-cluster", 8) {
+                return error_response(29, version, 31);
+            }
             let _rt = r.i8();
             let _rn = r.string();
             let _pt = r.i8();
@@ -1741,6 +1798,9 @@ pub fn handle_request(
         }
         31 => {
             // DeleteAcls v1 (delete matching filter, return deleted)
+            if !acl_ok(broker, 4, "kafka-cluster", 7) {
+                return error_response(31, version, 31);
+            }
             let rt = r.i8();
             let rn = r.string();
             let pt = r.i8();
@@ -1817,8 +1877,10 @@ pub fn handle_conn<S: Read + Write>(
     host: &str,
     port: i32,
     require_sasl: bool,
+    mtls_principal: &str,
 ) -> io::Result<()> {
     let mut sasl = crate::scram::SaslState::default();
+    PRINCIPAL.with(|p| *p.borrow_mut() = mtls_principal.to_string());
     loop {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf) {
@@ -1858,6 +1920,11 @@ pub fn handle_conn<S: Read + Write>(
             };
             let users = broker.live_cfg().sasl_users;
             let (code, out) = crate::scram::authenticate(&mut sasl, &payload, &users);
+            if code == 0 && !sasl.authenticated.is_empty() {
+                PRINCIPAL.with(|p| {
+                    *p.borrow_mut() = format!("User:{}", sasl.authenticated);
+                });
+            }
             if code != 0 {
                 let resp_body = sasl_auth_response(version, code, &out);
                 let mut framed = Writer::default();

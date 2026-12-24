@@ -16,6 +16,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "0.26", optional = true }
 ring = { version = "0.17", optional = true }
+ruzstd = { version = "0.8.2", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

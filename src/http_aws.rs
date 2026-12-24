@@ -337,6 +337,27 @@ fn handle_aws_inner(
             rest = &rest[pos + 15..];
         }
     }
+    if is_json {
+        for (i, a) in parse_json_message_attributes(&body_str)
+            .into_iter()
+            .enumerate()
+        {
+            let n = i + 1;
+            let binary = a.data_type.to_ascii_lowercase().starts_with("binary");
+            params.push((format!("MessageAttribute.{n}.Name"), a.name));
+            params.push((format!("MessageAttribute.{n}.Value.DataType"), a.data_type));
+            if binary {
+                params.push((format!("MessageAttribute.{n}.Value.BinaryValue"), a.value));
+            } else {
+                params.push((format!("MessageAttribute.{n}.Value.StringValue"), a.value));
+            }
+        }
+        if let Some(names) = json_string_array(&body_str, "MessageAttributeNames") {
+            for (i, name) in names.into_iter().enumerate() {
+                params.push((format!("MessageAttributeName.{}", i + 1), name));
+            }
+        }
+    }
     let action = get(&params, "Action").unwrap_or("").to_string();
     log("debug", "aws", &format!("action={action}"), &trace);
     let region = broker.cfg.region.clone();
@@ -456,6 +477,8 @@ fn handle_aws_inner(
         "SendMessage" => {
             let name = queue_name(&params);
             let body = p("MessageBody");
+            let attrs = collect_message_attributes(&params, "");
+            let md5_attrs = md5_message_attributes(&attrs);
             let (id, md5) = sqs_send(
                 broker,
                 &name,
@@ -463,16 +486,27 @@ fn handle_aws_inner(
                 p("MessageGroupId"),
                 p("MessageDeduplicationId"),
                 p("DelaySeconds").parse().unwrap_or(0),
+                attrs,
             );
+            let attr_json = if md5_attrs.is_empty() {
+                String::new()
+            } else {
+                format!(",\"MD5OfMessageAttributes\":\"{md5_attrs}\"")
+            };
+            let attr_xml = if md5_attrs.is_empty() {
+                String::new()
+            } else {
+                format!("<MD5OfMessageAttributes>{md5_attrs}</MD5OfMessageAttributes>")
+            };
             if is_json {
                 (
                     200,
                     "application/x-amz-json-1.0",
-                    format!("{{\"MessageId\":\"{id}\",\"MD5OfMessageBody\":\"{md5}\"}}"),
+                    format!("{{\"MessageId\":\"{id}\",\"MD5OfMessageBody\":\"{md5}\"{attr_json}}}"),
                 )
             } else {
                 xml(format!(
-                    "<MD5OfMessageBody>{md5}</MD5OfMessageBody><MessageId>{id}</MessageId>"
+                    "<MD5OfMessageBody>{md5}</MD5OfMessageBody>{attr_xml}<MessageId>{id}</MessageId>"
                 ))
             }
         }
@@ -487,6 +521,10 @@ fn handle_aws_inner(
                     break;
                 }
                 let entry_id = p(&format!("SendMessageBatchRequestEntry.{i}.Id"));
+                let attrs = collect_message_attributes(
+                    &params,
+                    &format!("SendMessageBatchRequestEntry.{i}."),
+                );
                 let (id, md5) = sqs_send(
                     broker,
                     &name,
@@ -494,6 +532,7 @@ fn handle_aws_inner(
                     p(&format!("SendMessageBatchRequestEntry.{i}.MessageGroupId")),
                     String::new(),
                     0,
+                    attrs,
                 );
                 batch_json.push((entry_id.clone(), id.clone(), md5.clone()));
                 entries += &format!("<SendMessageBatchResultEntry><Id>{entry_id}</Id><MessageId>{id}</MessageId><MD5OfMessageBody>{md5}</MD5OfMessageBody></SendMessageBatchResultEntry>");
@@ -523,15 +562,19 @@ fn handle_aws_inner(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             };
+            let want = requested_attr_names(&params);
             if is_json {
-                let items: Vec<String> = msgs.iter().map(|m| format!("{{\"MessageId\":\"{}\",\"ReceiptHandle\":\"{}\",\"MD5OfBody\":\"{}\",\"Body\":\"{}\"}}", m.id, m.receipt, md5_body(&m.body), json_escape(&m.body))).collect();
+                let items: Vec<String> = msgs.iter().map(|m| {
+                    let attrs = format_attrs_json(m, &want);
+                    format!("{{\"MessageId\":\"{}\",\"ReceiptHandle\":\"{}\",\"MD5OfBody\":\"{}\",\"Body\":\"{}\"{attrs}}}", m.id, m.receipt, md5_body(&m.body), json_escape(&m.body))
+                }).collect();
                 (
                     200,
                     "application/x-amz-json-1.0",
                     format!("{{\"Messages\":[{}]}}", items.join(",")),
                 )
             } else {
-                xml(msgs.iter().map(|m| format!("<Message><MessageId>{}</MessageId><ReceiptHandle>{}</ReceiptHandle><MD5OfBody>{}</MD5OfBody><Body>{}</Body></Message>", m.id, m.receipt, md5_body(&m.body), xml_escape(&m.body))).collect())
+                xml(msgs.iter().map(|m| format!("<Message><MessageId>{}</MessageId><ReceiptHandle>{}</ReceiptHandle><MD5OfBody>{}</MD5OfBody><Body>{}</Body>{}</Message>", m.id, m.receipt, md5_body(&m.body), xml_escape(&m.body), format_attrs_xml(m, &want))).collect())
             }
         }
         "DeleteMessage" => {
@@ -782,6 +825,7 @@ fn sqs_send(
     group: String,
     dedup_id: String,
     delay_secs: i64,
+    attrs: Vec<crate::broker::SqsAttr>,
 ) -> (String, String) {
     let id = broker.next_id("sqs");
     let md5 = md5_body(&body);
@@ -831,7 +875,7 @@ fn sqs_send(
         visible_at: now_ms() + delay * 1000,
         receive_count: 0,
         group,
-        attrs: vec![],
+        attrs,
     });
     (id, md5)
 }
@@ -881,7 +925,7 @@ fn sqs_receive(
     }
     for (dlq, m) in dlq_moves {
         broker.metrics.dlq_messages.fetch_add(1, Ordering::Relaxed);
-        sqs_send(broker, &dlq, m.body, m.group, String::new(), 0);
+        sqs_send(broker, &dlq, m.body, m.group, String::new(), 0, m.attrs);
     }
     out
 }
@@ -931,6 +975,7 @@ fn sns_fanout(broker: &Arc<Broker>, topic: &str, message: &str, subject: &str, m
                     String::new(),
                     String::new(),
                     0,
+                    vec![],
                 );
             }
             "email" | "email-json" => {
@@ -942,17 +987,33 @@ fn sns_fanout(broker: &Arc<Broker>, topic: &str, message: &str, subject: &str, m
                         String::new(),
                         String::new(),
                         0,
+                        vec![],
                     );
                 } else {
-                    let (host, port, from) = (
+                    let (host, port, from, user, password, tls, insecure) = (
                         broker.cfg.smtp_host.clone(),
                         broker.cfg.smtp_port,
                         broker.cfg.smtp_from.clone(),
+                        broker.cfg.smtp_user.clone(),
+                        broker.cfg.smtp_password.clone(),
+                        broker.cfg.smtp_tls.clone(),
+                        broker.cfg.smtp_tls_insecure,
                     );
                     let (to, subj, body) =
                         (s.endpoint.clone(), subject.to_string(), message.to_string());
                     std::thread::spawn(move || {
-                        let _ = smtp_send(&host, port, &from, &to, &subj, &body);
+                        let _ = smtp_send(SmtpSend {
+                            host: &host,
+                            port,
+                            from: &from,
+                            to: &to,
+                            subject: &subj,
+                            body: &body,
+                            user: &user,
+                            password: &password,
+                            tls_mode: &tls,
+                            insecure,
+                        });
                     });
                 }
             }
@@ -979,24 +1040,61 @@ fn sns_fanout(broker: &Arc<Broker>, topic: &str, message: &str, subject: &str, m
     }
 }
 
-/// Minimal SMTP client (plain, no TLS/auth): EHLO/MAIL/RCPT/DATA.
-pub fn smtp_send(
-    host: &str,
-    port: u16,
-    from: &str,
-    to: &str,
-    subject: &str,
-    body: &str,
-) -> io::Result<()> {
-    use std::io::{BufRead, BufReader};
-    let stream = std::net::TcpStream::connect((host, port))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut w = stream;
-    fn expect(reader: &mut BufReader<std::net::TcpStream>, code: &str) -> io::Result<()> {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+pub enum SmtpIo {
+    Plain(std::net::TcpStream),
+    #[cfg(feature = "full")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+impl Read for SmtpIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            SmtpIo::Plain(s) => s.read(buf),
+            #[cfg(feature = "full")]
+            SmtpIo::Tls(s) => s.read(buf),
+        }
+    }
+}
+impl Write for SmtpIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            SmtpIo::Plain(s) => s.write(buf),
+            #[cfg(feature = "full")]
+            SmtpIo::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            SmtpIo::Plain(s) => s.flush(),
+            #[cfg(feature = "full")]
+            SmtpIo::Tls(s) => s.flush(),
+        }
+    }
+}
+
+struct SmtpConn {
+    io: SmtpIo,
+    buf: Vec<u8>,
+}
+impl SmtpConn {
+    fn read_line(&mut self) -> io::Result<String> {
+        loop {
+            if let Some(i) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&self.buf[..i + 2]).into_owned();
+                self.buf.drain(..i + 2);
+                return Ok(line);
+            }
+            let mut tmp = [0u8; 512];
+            let n = self.io.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "smtp eof"));
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+    fn expect(&mut self, code: &str) -> io::Result<String> {
+        let line = self.read_line()?;
         if line.starts_with(code) {
-            Ok(())
+            Ok(line)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1004,25 +1102,357 @@ pub fn smtp_send(
             ))
         }
     }
-    let mut line = String::new();
-    expect(&mut reader, "220")?;
-    write!(w, "EHLO lumenmq\r\n")?;
-    // consume multiline 250-...250
-    loop {
-        line.clear();
-        reader.read_line(&mut line)?;
-        if line.starts_with("250 ") || line.is_empty() {
+    fn ehlo(&mut self) -> io::Result<String> {
+        write!(self.io, "EHLO lumenmq\r\n")?;
+        self.io.flush()?;
+        let mut caps = String::new();
+        loop {
+            let line = self.read_line()?;
+            caps.push_str(&line);
+            if line.starts_with("250 ") || line.is_empty() {
+                break;
+            }
+        }
+        Ok(caps)
+    }
+    fn upgrade_tls(&mut self, host: &str, insecure: bool) -> io::Result<()> {
+        let stream = match &self.io {
+            SmtpIo::Plain(s) => s.try_clone()?,
+            #[cfg(feature = "full")]
+            SmtpIo::Tls(_) => return Ok(()),
+        };
+        self.io = crate::tls::smtp_tls(stream, host, insecure)?;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+pub struct SmtpSend<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    pub user: &'a str,
+    pub password: &'a str,
+    pub tls_mode: &'a str,
+    pub insecure: bool,
+}
+/// SMTP client with optional AUTH LOGIN and TLS/STARTTLS.
+pub fn smtp_send(msg: SmtpSend<'_>) -> io::Result<()> {
+    let SmtpSend {
+        host,
+        port,
+        from,
+        to,
+        subject,
+        body,
+        user,
+        password,
+        tls_mode,
+        insecure,
+    } = msg;
+    let stream = std::net::TcpStream::connect((host, port))?;
+    let mut conn = SmtpConn {
+        io: SmtpIo::Plain(stream),
+        buf: Vec::new(),
+    };
+    if tls_mode == "tls" || tls_mode == "on" {
+        conn.upgrade_tls(host, insecure)?;
+    }
+    conn.expect("220")?;
+    let mut caps = conn.ehlo()?;
+    if tls_mode == "starttls" {
+        write!(conn.io, "STARTTLS\r\n")?;
+        conn.io.flush()?;
+        conn.expect("220")?;
+        conn.upgrade_tls(host, insecure)?;
+        caps = conn.ehlo()?;
+    }
+    if !user.is_empty() {
+        if caps.to_ascii_uppercase().contains("AUTH") {
+            write!(conn.io, "AUTH LOGIN\r\n")?;
+            conn.io.flush()?;
+            conn.expect("334")?;
+            write!(conn.io, "{}\r\n", b64_encode(user.as_bytes()))?;
+            conn.io.flush()?;
+            conn.expect("334")?;
+            write!(conn.io, "{}\r\n", b64_encode(password.as_bytes()))?;
+            conn.io.flush()?;
+            conn.expect("235")?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "smtp: server did not advertise AUTH",
+            ));
+        }
+    }
+    write!(conn.io, "MAIL FROM:<{from}>\r\n")?;
+    conn.io.flush()?;
+    conn.expect("250")?;
+    write!(conn.io, "RCPT TO:<{to}>\r\n")?;
+    conn.io.flush()?;
+    conn.expect("250")?;
+    write!(conn.io, "DATA\r\n")?;
+    conn.io.flush()?;
+    conn.expect("354")?;
+    write!(
+        conn.io,
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n",
+        body.replace("\n.", "\n..")
+    )?;
+    conn.io.flush()?;
+    conn.expect("250")?;
+    write!(conn.io, "QUIT\r\n")?;
+    conn.io.flush()?;
+    Ok(())
+}
+
+fn collect_message_attributes(
+    params: &[(String, String)],
+    prefix: &str,
+) -> Vec<crate::broker::SqsAttr> {
+    let mut out = Vec::new();
+    for i in 1..32 {
+        let name = get(params, &format!("{prefix}MessageAttribute.{i}.Name"))
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            break;
+        }
+        let data_type = get(
+            params,
+            &format!("{prefix}MessageAttribute.{i}.Value.DataType"),
+        )
+        .unwrap_or("String")
+        .to_string();
+        let value = get(
+            params,
+            &format!("{prefix}MessageAttribute.{i}.Value.StringValue"),
+        )
+        .or_else(|| {
+            get(
+                params,
+                &format!("{prefix}MessageAttribute.{i}.Value.BinaryValue"),
+            )
+        })
+        .unwrap_or("")
+        .to_string();
+        out.push(crate::broker::SqsAttr {
+            name,
+            data_type,
+            value,
+        });
+    }
+    out
+}
+fn requested_attr_names(params: &[(String, String)]) -> Vec<String> {
+    let mut names = Vec::new();
+    for i in 1..32 {
+        let n = get(params, &format!("MessageAttributeName.{i}"))
+            .or_else(|| get(params, &format!("MessageAttributeNames.{i}")))
+            .unwrap_or("");
+        if n.is_empty() {
+            break;
+        }
+        names.push(n.to_string());
+    }
+    names
+}
+fn attr_wanted(attr: &crate::broker::SqsAttr, want: &[String]) -> bool {
+    want.iter()
+        .any(|w| w == "All" || w == ".*" || w == &attr.name)
+}
+fn format_attrs_json(m: &crate::broker::SqsMessage, want: &[String]) -> String {
+    let selected: Vec<_> = m.attrs.iter().filter(|a| attr_wanted(a, want)).collect();
+    if selected.is_empty() {
+        return String::new();
+    }
+    let md5 = md5_message_attributes(&m.attrs);
+    let body = selected
+        .iter()
+        .map(|a| {
+            let field = if a.data_type.to_ascii_lowercase().starts_with("binary") {
+                format!("\"BinaryValue\":\"{}\"", json_escape(&a.value))
+            } else {
+                format!("\"StringValue\":\"{}\"", json_escape(&a.value))
+            };
+            format!(
+                "\"{}\":{{\"DataType\":\"{}\",{field}}}",
+                json_escape(&a.name),
+                json_escape(&a.data_type)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(",\"MD5OfMessageAttributes\":\"{md5}\",\"MessageAttributes\":{{{body}}}")
+}
+fn format_attrs_xml(m: &crate::broker::SqsMessage, want: &[String]) -> String {
+    let mut out = String::new();
+    let selected: Vec<_> = m.attrs.iter().filter(|a| attr_wanted(a, want)).collect();
+    if !selected.is_empty() {
+        out += &format!(
+            "<MD5OfMessageAttributes>{}</MD5OfMessageAttributes>",
+            md5_message_attributes(&m.attrs)
+        );
+    }
+    for a in selected {
+        let val = if a.data_type.to_ascii_lowercase().starts_with("binary") {
+            format!("<BinaryValue>{}</BinaryValue>", xml_escape(&a.value))
+        } else {
+            format!("<StringValue>{}</StringValue>", xml_escape(&a.value))
+        };
+        out += &format!(
+            "<MessageAttribute><Name>{}</Name><Value><DataType>{}</DataType>{val}</Value></MessageAttribute>",
+            xml_escape(&a.name),
+            xml_escape(&a.data_type)
+        );
+    }
+    out
+}
+pub fn md5_message_attributes(attrs: &[crate::broker::SqsAttr]) -> String {
+    if attrs.is_empty() {
+        return String::new();
+    }
+    let mut sorted = attrs.to_vec();
+    sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let mut buf = Vec::new();
+    for a in &sorted {
+        push_len_bytes(&mut buf, a.name.as_bytes());
+        push_len_bytes(&mut buf, a.data_type.as_bytes());
+        let binary = a
+            .data_type
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("binary");
+        buf.push(if binary { 2 } else { 1 });
+        let raw = if binary {
+            b64_decode(&a.value).unwrap_or_else(|| a.value.as_bytes().to_vec())
+        } else {
+            a.value.as_bytes().to_vec()
+        };
+        push_len_bytes(&mut buf, &raw);
+    }
+    crate::util::md5_hex(&buf)
+}
+fn push_len_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend((data.len() as u32).to_be_bytes());
+    buf.extend(data);
+}
+fn parse_json_message_attributes(body: &str) -> Vec<crate::broker::SqsAttr> {
+    let Some(start) = body.find("\"MessageAttributes\"") else {
+        return vec![];
+    };
+    let rest = &body[start..];
+    let Some(obj) = rest.find('{') else {
+        return vec![];
+    };
+    let slice = &rest[obj..];
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < slice.len() {
+        let Some(q) = slice[i..].find('"') else { break };
+        let name_start = i + q + 1;
+        let Some(q2) = slice[name_start..].find('"') else {
+            break;
+        };
+        let name = slice[name_start..name_start + q2].to_string();
+        let after = name_start + q2 + 1;
+        if name == "DataType" || name == "StringValue" || name == "BinaryValue" {
+            i = after;
+            continue;
+        }
+        if let Some(brace) = slice[after..].find('{') {
+            let inner = &slice[after + brace..];
+            let data_type = json_str(inner, "DataType").unwrap_or_else(|| "String".into());
+            let value = json_str(inner, "StringValue")
+                .or_else(|| json_str(inner, "BinaryValue"))
+                .unwrap_or_default();
+            if !name.is_empty() && inner.starts_with('{') {
+                out.push(crate::broker::SqsAttr {
+                    name,
+                    data_type,
+                    value,
+                });
+            }
+            i = after + brace + 1;
+        } else {
+            break;
+        }
+        if out.len() >= 10 {
             break;
         }
     }
-    write!(w, "MAIL FROM:<{from}>\r\n")?;
-    expect(&mut reader, "250")?;
-    write!(w, "RCPT TO:<{to}>\r\n")?;
-    expect(&mut reader, "250")?;
-    write!(w, "DATA\r\n")?;
-    expect(&mut reader, "354")?;
-    write!(w, "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n", body.replace("\n.", "\n.."))?;
-    expect(&mut reader, "250")?;
-    write!(w, "QUIT\r\n")?;
-    Ok(())
+    out
+}
+fn json_string_array(body: &str, key: &str) -> Option<Vec<String>> {
+    let pat = format!("\"{key}\"");
+    let idx = body.find(&pat)? + pat.len();
+    let rest = body[idx..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let mut out = Vec::new();
+    for part in rest[..end].split(',') {
+        let p = part.trim().trim_matches('"');
+        if !p.is_empty() {
+            out.push(p.to_string());
+        }
+    }
+    Some(out)
+}
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let c = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (a << 16) | (b << 8) | c;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s
+        .bytes()
+        .filter(|b| *b != b'=' && !b.is_ascii_whitespace())
+        .collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= (val(*b)? as u32) << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }

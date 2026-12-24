@@ -89,13 +89,13 @@ def main():
     try:
         def compression():
             from kafka import KafkaProducer,KafkaConsumer
-            for codec in ("gzip","snappy","lz4"):
+            for codec in ("gzip","snappy","lz4","zstd"):
                 pr=KafkaProducer(bootstrap_servers=bs,compression_type=codec,acks="all",**sasl)
                 pr.send(f"comp-{codec}",value=(codec+"-payload-"*20).encode()).get(timeout=10); pr.close()
                 c=KafkaConsumer(f"comp-{codec}",bootstrap_servers=bs,group_id=f"g-{codec}",auto_offset_reset="earliest",consumer_timeout_ms=5000,**sasl)
                 got=[m.value.decode() for m in c]; c.close()
                 assert got and got[0].startswith(codec+"-payload"), (codec,got)
-        check("kafka compression gzip/snappy/lz4",compression)
+        check("kafka compression gzip/snappy/lz4/zstd",compression)
         def scram():
             from kafka import KafkaProducer
             pr=KafkaProducer(bootstrap_servers=bs,security_protocol="SASL_PLAINTEXT",sasl_mechanism="SCRAM-SHA-256",sasl_plain_username="alice",sasl_plain_password="wonderland")
@@ -188,10 +188,19 @@ def main():
             p2=start(d2,kafka=19293,aws=18463,admin=19290,native=19292,extra='raft_id = 2\nraft_peers = "127.0.0.1:19192"\n')
             try:
                 time.sleep(3)
-                # produce on both; leader replicates to follower
+                # produce only on the leader; follower must reject client writes
+                accepted=0; rejected=0
                 for port in (19192,19292):
                     s=socket.create_connection(("127.0.0.1",port))
-                    data=b"PRODUCE raft-topic 0 0\nraft-msg"; s.sendall(struct.pack(">I",len(data))+data); s.recv(1024); s.close()
+                    data=b"PRODUCE raft-topic 0 0\nraft-msg"; s.sendall(struct.pack(">I",len(data))+data)
+                    n=struct.unpack(">I",s.recv(4))[0]; buf=b""
+                    while len(buf)<n: buf+=s.recv(n-len(buf))
+                    if buf.startswith(b"OK"): accepted+=1
+                    else:
+                        assert b"not leader" in buf, buf
+                        rejected+=1
+                    s.close()
+                assert accepted==1 and rejected==1, (accepted,rejected)
                 time.sleep(1)
                 counts=[]
                 for port in (19192,19292):
@@ -204,6 +213,45 @@ def main():
             finally: stop(p2)
         finally: stop(p1)
     check("raft subset election+replication 2 nodes",raft)
+    def raft_failover():
+        dirs=[tempfile.mkdtemp() for _ in range(3)]
+        peers=["127.0.0.1:19392","127.0.0.1:19492","127.0.0.1:19592"]
+        procs=[]
+        try:
+            for i,d in enumerate(dirs):
+                others=",".join(p for j,p in enumerate(peers) if j!=i)
+                procs.append(start(d,kafka=19393+i*100,aws=18553+i*10,admin=19390+i*100,native=19392+i*100,
+                                   extra=f'raft_id = {i+1}\nraft_peers = "{others}"\nraft_token = "peer-secret"\n'))
+            time.sleep(4)
+            def produce(port):
+                s=socket.create_connection(("127.0.0.1",port))
+                data=b"PRODUCE raft-fo 0 0\nbefore"; s.sendall(struct.pack(">I",len(data))+data)
+                n=struct.unpack(">I",s.recv(4))[0]; buf=b""
+                while len(buf)<n: buf+=s.recv(n-len(buf))
+                s.close(); return buf
+            leader=None
+            for port in (19392,19492,19592):
+                if produce(port).startswith(b"OK"):
+                    leader=port; break
+            assert leader, "no leader"
+            stop(procs[[19392,19492,19592].index(leader)])
+            time.sleep(4)
+            survivors=[p for p in (19392,19492,19592) if p!=leader]
+            wrote=False
+            for port in survivors:
+                data=b"PRODUCE raft-fo 0 0\nafter"
+                s=socket.create_connection(("127.0.0.1",port))
+                s.sendall(struct.pack(">I",len(data))+data)
+                n=struct.unpack(">I",s.recv(4))[0]; buf=b""
+                while len(buf)<n: buf+=s.recv(n-len(buf))
+                s.close()
+                if buf.startswith(b"OK"): wrote=True
+            assert wrote, "failover produce failed"
+        finally:
+            for p in procs:
+                try: stop(p)
+                except Exception: pass
+    check("raft 3-node failover after leader stop",raft_failover)
     failed=[n for n,ok in results if not ok]
     print(f"\n{len(results)-len(failed)}/{len(results)} extra checks passed")
     sys.exit(1 if failed else 0)

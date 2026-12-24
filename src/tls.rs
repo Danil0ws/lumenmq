@@ -35,6 +35,16 @@ impl Write for Conn {
     }
 }
 impl Conn {
+    pub fn peer_principal(&self) -> Option<String> {
+        match self {
+            Conn::Plain(_) => None,
+            #[cfg(feature = "full")]
+            Conn::Tls(s) => s.conn.peer_certificates().and_then(|certs| {
+                let der = certs.first()?.as_ref();
+                cn_from_cert(der).map(|cn| format!("User:{cn}"))
+            }),
+        }
+    }
     pub fn raw_fd(&self) -> Option<i32> {
         match self {
             Conn::Plain(s) => {
@@ -174,6 +184,104 @@ pub fn accept_tls(_s: TcpStream, _c: ()) -> io::Result<Conn> {
         io::ErrorKind::Unsupported,
         "TLS requires full feature",
     ))
+}
+
+#[cfg(feature = "full")]
+fn cn_from_cert(der: &[u8]) -> Option<String> {
+    let oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let mut last = None;
+    let mut i = 0;
+    while i + oid.len() + 2 < der.len() {
+        if der[i..].starts_with(&oid) {
+            let tag = der[i + oid.len()];
+            let len = der[i + oid.len() + 1] as usize;
+            let start = i + oid.len() + 2;
+            if (tag == 0x0c || tag == 0x13) && start + len <= der.len() {
+                if let Ok(cn) = std::str::from_utf8(&der[start..start + len]) {
+                    last = Some(cn.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    last
+}
+
+/// Wrap an outbound SMTP socket in TLS (implicit TLS or STARTTLS).
+#[cfg(feature = "full")]
+pub fn smtp_tls(
+    stream: TcpStream,
+    host: &str,
+    insecure: bool,
+) -> io::Result<crate::http_aws::SmtpIo> {
+    let cfg = if insecure {
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth()
+    } else {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
+    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+    Ok(crate::http_aws::SmtpIo::Tls(Box::new(
+        rustls::StreamOwned::new(conn, stream),
+    )))
+}
+#[cfg(not(feature = "full"))]
+pub fn smtp_tls(
+    _stream: TcpStream,
+    _host: &str,
+    _insecure: bool,
+) -> io::Result<crate::http_aws::SmtpIo> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SMTP TLS requires the full feature",
+    ))
+}
+
+#[cfg(feature = "full")]
+#[derive(Debug)]
+struct NoVerify;
+#[cfg(feature = "full")]
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Outbound HTTPS POST (SNS delivery / OTLP) using rustls + webpki-roots. http:// uses plain TCP.

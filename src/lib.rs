@@ -137,7 +137,15 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
     match listener.protocol.as_str() {
         "kafka" => {
             let require_sasl = listener.auth == "sasl";
-            let _ = kafka::handle_conn(&broker, &mut conn, &advertise_host, port, require_sasl);
+            let mtls_principal = conn.peer_principal().unwrap_or_default();
+            let _ = kafka::handle_conn(
+                &broker,
+                &mut conn,
+                &advertise_host,
+                port,
+                require_sasl,
+                &mtls_principal,
+            );
         }
         "aws-http" | "http" => {
             if let Ok(Some(req)) = http_aws::read_http(&mut conn) {

@@ -587,6 +587,159 @@ fn healthz_fails_after_shutdown() {
 }
 
 #[test]
+fn durable_txn_hides_uncommitted_after_restart() {
+    let mut cfg = temp_cfg("txn-durable");
+    cfg.listeners.clear();
+    let dir = cfg.data_dir.clone();
+    {
+        let broker = Broker::open(cfg.clone()).unwrap();
+        broker.create_topic("tx", 1).unwrap();
+        broker.txns.lock().unwrap().insert(
+            "t1".into(),
+            lumenmq::broker::Txn {
+                id: "t1".into(),
+                producer_id: 42,
+                epoch: 0,
+                state: "ongoing".into(),
+                partitions: vec![("tx".into(), 0)],
+                groups: vec![],
+                pending_offsets: vec![],
+            },
+        );
+        broker
+            .produce(
+                "tx",
+                0,
+                b"k".to_vec(),
+                b"secret".to_vec(),
+                vec![("__lumen_txn_pid".into(), b"42:0".to_vec())],
+            )
+            .unwrap();
+        broker.save_txns();
+    }
+    let broker = Broker::open(cfg).unwrap();
+    let recs = broker.fetch("tx", 0, 0, 10, 1 << 20);
+    assert_eq!(recs.len(), 1);
+    assert!(!broker.committed_pids.lock().unwrap().contains(&(42, 0)));
+    broker.finish_txn("t1", 0, false);
+    assert!(broker.aborted_pids.lock().unwrap().contains(&(42, 0)));
+    drop(broker);
+    let broker = Broker::open(lumenmq::config::Config {
+        data_dir: dir,
+        ..temp_cfg("txn-durable-reopen")
+    })
+    .unwrap();
+    assert!(broker.aborted_pids.lock().unwrap().contains(&(42, 0)));
+}
+
+#[test]
+fn acl_enforce_denies_without_allow() {
+    let mut cfg = temp_cfg("acl");
+    cfg.acl_enforce = true;
+    cfg.super_users = vec!["admin".into()];
+    cfg.listeners = vec![
+        Listener {
+            name: "kafka".into(),
+            bind: "127.0.0.1:19593".into(),
+            protocol: "kafka".into(),
+            auth: "sasl".into(),
+            ..Default::default()
+        },
+        Listener {
+            name: "admin".into(),
+            bind: "127.0.0.1:19594".into(),
+            protocol: "http".into(),
+            ..Default::default()
+        },
+    ];
+    cfg.sasl_users.insert("admin".into(), "admin-pw".into());
+    cfg.sasl_users.insert("bob".into(), "bob-pw".into());
+    let broker = lumenmq::serve(cfg).unwrap();
+    assert!(broker.live_cfg().acl_enforce);
+    broker.acls.lock().unwrap().push(lumenmq::broker::Acl {
+        resource_type: 2,
+        resource_name: "open-topic".into(),
+        pattern_type: 3,
+        principal: "User:bob".into(),
+        host: "*".into(),
+        operation: 2,
+        permission: 3,
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    fn sasl_plain(stream: &mut TcpStream, user: &str, pass: &str) {
+        let mut body = Writer::default();
+        body.string("PLAIN");
+        let _ = kafka_rpc(stream, 17, 0, 1, &body.b);
+        let payload = format!("\0{user}\0{pass}");
+        let mut auth = Writer::default();
+        auth.i32(payload.len() as i32);
+        auth.raw(payload.as_bytes());
+        let resp = kafka_rpc(stream, 36, 0, 2, &auth.b);
+        assert_eq!(i16::from_be_bytes(resp[4..6].try_into().unwrap()), 0);
+    }
+
+    let mut admin = TcpStream::connect("127.0.0.1:19593").unwrap();
+    sasl_plain(&mut admin, "admin", "admin-pw");
+    let mut create = Writer::default();
+    create.i32(1);
+    create.string("open-topic");
+    create.i32(1);
+    create.i16(1);
+    create.i32(0);
+    create.i32(0);
+    create.i32(5000);
+    let created = kafka_rpc(&mut admin, 19, 0, 3, &create.b);
+    assert!(
+        created.windows(2).any(|w| w == 0i16.to_be_bytes()),
+        "{created:?}"
+    );
+
+    let mut bob = TcpStream::connect("127.0.0.1:19593").unwrap();
+    sasl_plain(&mut bob, "bob", "bob-pw");
+    let mut produce = Writer::default();
+    produce.i16(-1);
+    produce.i16(1);
+    produce.i32(5000);
+    produce.i32(1);
+    produce.string("secret-topic");
+    produce.i32(1);
+    produce.i32(0);
+    let batch = encode_record_batch(&[Record {
+        offset: 0,
+        timestamp: 1,
+        key: b"k".to_vec(),
+        value: b"nope".to_vec(),
+        headers: vec![],
+    }]);
+    produce.bytes(&batch);
+    let denied = kafka_rpc(&mut bob, 0, 3, 4, &produce.b);
+    assert!(
+        !broker.acl_allows("User:bob", 2, "secret-topic", 4),
+        "acl_allows should deny bob on secret-topic"
+    );
+    assert!(
+        denied.windows(2).any(|w| w == 29i16.to_be_bytes()),
+        "bob must be denied on secret-topic: {denied:?}"
+    );
+
+    let mut produce_ok = Writer::default();
+    produce_ok.i16(-1);
+    produce_ok.i16(1);
+    produce_ok.i32(5000);
+    produce_ok.i32(1);
+    produce_ok.string("open-topic");
+    produce_ok.i32(1);
+    produce_ok.i32(0);
+    produce_ok.bytes(&batch);
+    let allowed = kafka_rpc(&mut bob, 0, 3, 5, &produce_ok.b);
+    assert!(
+        !allowed.windows(2).any(|w| w == 29i16.to_be_bytes()),
+        "bob must write open-topic: {allowed:?}"
+    );
+}
+
+#[test]
 fn packaging_files_exist() {
     let root = env!("CARGO_MANIFEST_DIR");
     for rel in [
@@ -889,4 +1042,131 @@ fn auth_mtls_requires_client_certificate() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(text.contains("ok"), "{text}");
+}
+
+#[test]
+fn sqs_message_attributes_roundtrip() {
+    let mut cfg = temp_cfg("sqs-attrs");
+    cfg.listeners[1].bind = "127.0.0.1:19944".into();
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let created = http(19944, "Action=CreateQueue&QueueName=attr-q");
+    assert!(created.contains("attr-q"), "{created}");
+    let sent = http(
+        19944,
+        "Action=SendMessage&QueueName=attr-q&MessageBody=hello-attr&MessageAttribute.1.Name=Color&MessageAttribute.1.Value.DataType=String&MessageAttribute.1.Value.StringValue=blue",
+    );
+    assert!(sent.contains("MD5OfMessageAttributes"), "{sent}");
+    let recv = http(
+        19944,
+        "Action=ReceiveMessage&QueueName=attr-q&MessageAttributeName.1=All&WaitTimeSeconds=1",
+    );
+    assert!(recv.contains("hello-attr"), "{recv}");
+    assert!(recv.contains("Color"), "{recv}");
+    assert!(recv.contains("blue"), "{recv}");
+}
+
+#[test]
+fn smtp_auth_login_succeeds() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:12526").unwrap();
+    std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+        let mut w = s;
+        let _ = w.write_all(b"220 fake\r\n");
+        let mut login_step = 0u8;
+        let mut in_data = false;
+        loop {
+            let mut line = String::new();
+            if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if in_data {
+                if line == ".\r\n" {
+                    in_data = false;
+                    let _ = w.write_all(b"250 ok\r\n");
+                }
+                continue;
+            }
+            if line.starts_with("EHLO") {
+                let _ = w.write_all(b"250-fake\r\n250 AUTH LOGIN\r\n");
+            } else if line.starts_with("AUTH LOGIN") {
+                login_step = 1;
+                let _ = w.write_all(b"334 VXNlcm5hbWU6\r\n");
+            } else if login_step == 1 {
+                login_step = 2;
+                let _ = w.write_all(b"334 UGFzc3dvcmQ6\r\n");
+            } else if login_step == 2 {
+                login_step = 0;
+                let _ = w.write_all(b"235 ok\r\n");
+            } else if line.starts_with("DATA") {
+                in_data = true;
+                let _ = w.write_all(b"354 go\r\n");
+            } else if line.starts_with("QUIT") {
+                let _ = w.write_all(b"221 bye\r\n");
+                break;
+            } else {
+                let _ = w.write_all(b"250 ok\r\n");
+            }
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    lumenmq::http_aws::smtp_send(lumenmq::http_aws::SmtpSend {
+        host: "127.0.0.1",
+        port: 12526,
+        from: "a@test",
+        to: "b@test",
+        subject: "subj",
+        body: "body",
+        user: "lumen",
+        password: "pw",
+        tls_mode: "off",
+        insecure: false,
+    })
+    .unwrap();
+}
+
+#[test]
+fn raft_leader_replicates_and_follower_rejects_produce() {
+    fn node(id: u64, native: u16, peer: u16, dir: &str) -> Config {
+        let mut cfg = temp_cfg(dir);
+        cfg.raft_id = id;
+        cfg.raft_peers = format!("127.0.0.1:{peer}");
+        cfg.raft_token = "peer-secret".into();
+        cfg.listeners = vec![Listener {
+            name: "native".into(),
+            bind: format!("127.0.0.1:{native}"),
+            protocol: "lumen".into(),
+            ..Default::default()
+        }];
+        cfg
+    }
+    let _a = lumenmq::serve(node(1, 19992, 19982, "raft-a")).unwrap();
+    let _b = lumenmq::serve(node(2, 19982, 19992, "raft-b")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let mut ok_port = 0u16;
+    let mut err_port = 0u16;
+    for port in [19992u16, 19982] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        lumenmq::native::write_frame(&mut s, "PRODUCE raft-t 0 1", b"kmsg").unwrap();
+        let (h, _) = lumenmq::native::read_frame(&mut s).unwrap().unwrap();
+        if h.starts_with("OK") {
+            ok_port = port;
+        } else {
+            assert!(h.contains("not leader"), "{h}");
+            err_port = port;
+        }
+    }
+    assert!(ok_port != 0 && err_port != 0, "one leader and one follower");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    for port in [19992u16, 19982] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        lumenmq::native::write_frame(&mut s, "FETCH raft-t 0 0 10", &[]).unwrap();
+        let (h, payload) = lumenmq::native::read_frame(&mut s).unwrap().unwrap();
+        assert!(h.starts_with("OK"), "{port} {h}");
+        assert!(
+            payload.windows(3).any(|w| w == b"msg"),
+            "{port} missing replica"
+        );
+    }
 }
