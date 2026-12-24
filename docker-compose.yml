@@ -1,20 +1,34 @@
 name: lumenmq-compose
 
-# Default image is the GHCR tag of this branch. Override with LUMENMQ_IMAGE
-# or rebuild locally: docker compose up -d --build
+# Release branch image. Override with LUMENMQ_IMAGE or rebuild:
+# docker compose up -d --build
 services:
   lumenmq:
     build: .
-    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-docker-compose-ci-246b}
+    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b}
     pull_policy: missing
     restart: unless-stopped
     ports:
       - "19090:9090"
       - "19093:9093"
       - "18443:8443"
+      - "18080:8080"
     volumes:
       - lumenmq-data:/var/lib/lumenmq
       - ./deploy/compose/config.toml:/etc/lumenmq/config.toml:ro
+
+  dashboard:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    network_mode: "service:lumenmq"
+    working_dir: /srv
+    command: ["python", "server.py"]
+    environment:
+      LUMENMQ_ADMIN: http://127.0.0.1:9090
+    volumes:
+      - ./deploy/dashboard:/srv:ro
+    depends_on:
+      - lumenmq
 
 volumes:
   lumenmq-data:

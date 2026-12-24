@@ -29,6 +29,7 @@ jobs:
             type=ref,event=branch
             type=sha,format=short,prefix=sha-
             type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
             type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/build-push-action@v6
         with:

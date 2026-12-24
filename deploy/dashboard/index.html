@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LumenMQ 0.3.0</title>
+  <style>
+    :root {
+      --bg: #101418;
+      --panel: #1a2129;
+      --line: #2c3844;
+      --text: #e7eef5;
+      --muted: #93a4b5;
+      --ok: #3dbe7a;
+      --wait: #d6a23a;
+      --bad: #d46565;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 15px/1.45 "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header, main { max-width: 980px; margin: 0 auto; padding: 24px; }
+    header { display: flex; justify-content: space-between; gap: 16px; align-items: end; }
+    h1 { margin: 0; font-size: 28px; font-weight: 650; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    .muted { color: var(--muted); }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .stat { font-size: 22px; font-weight: 650; margin-top: 6px; }
+    .ok { color: var(--ok); }
+    .wait { color: var(--wait); }
+    .bad { color: var(--bad); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 550; width: 34%; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+    }
+    pre {
+      background: #0c1014;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      overflow: auto;
+    }
+    @media (max-width: 760px) {
+      .grid { grid-template-columns: 1fr; }
+      header { display: block; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="muted">branch de release</div>
+      <h1>LumenMQ 0.3.0</h1>
+    </div>
+    <div class="muted" id="clock">America/Sao_Paulo</div>
+  </header>
+  <main>
+    <section class="grid">
+      <article class="card">
+        <div class="muted">Broker /healthz</div>
+        <div class="stat wait" id="health">consultando</div>
+      </article>
+      <article class="card">
+        <div class="muted">Broker /readyz</div>
+        <div class="stat wait" id="ready">consultando</div>
+      </article>
+      <article class="card">
+        <div class="muted">Versão</div>
+        <div class="stat">0.3.0</div>
+      </article>
+    </section>
+
+    <section class="card" style="margin-top:12px">
+      <h2>Branch, versão e tags</h2>
+      <table>
+        <tr><th>Branch</th><td><code>cursor/v0.3-release-246b</code></td></tr>
+        <tr><th>Versão Cargo</th><td><code>0.3.0</code></td></tr>
+        <tr><th>Tag Git</th><td><code>v0.3.0</code></td></tr>
+        <tr><th>Imagem da branch</th><td><code>ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b</code></td></tr>
+        <tr><th>Imagem da versão</th><td><code>ghcr.io/danil0ws/lumenmq:0.3.0</code></td></tr>
+        <tr><th>Imagem da tag Git</th><td><code>ghcr.io/danil0ws/lumenmq:v0.3.0</code> quando a tag existir no registry</td></tr>
+      </table>
+    </section>
+
+    <section class="card" style="margin-top:12px">
+      <h2>Stack local</h2>
+      <table>
+        <tr><th>Dashboard</th><td><code>http://127.0.0.1:18080</code></td></tr>
+        <tr><th>Admin</th><td><code>http://127.0.0.1:19090/healthz</code></td></tr>
+        <tr><th>Kafka SASL</th><td><code>127.0.0.1:19093</code> usuário <code>lumen</code></td></tr>
+        <tr><th>SQS SigV4</th><td><code>http://127.0.0.1:18443</code> chave <code>AKIDCOMPOSE</code></td></tr>
+      </table>
+    </section>
+
+    <section class="card" style="margin-top:12px">
+      <h2>Exemplo para criar a branch</h2>
+      <pre>git checkout main
+git pull origin main
+git checkout -b cursor/v0.3-release-246b
+
+# Cargo.toml e Cargo.lock: version = "0.3.0"
+git add Cargo.toml Cargo.lock deploy/dashboard docker-compose.yml
+git commit -m "Release 0.3.0 with version tags and dashboard example"
+git push -u origin cursor/v0.3-release-246b
+
+git tag -a v0.3.0 -m "LumenMQ 0.3.0"
+git push origin v0.3.0
+
+docker compose up -d
+# dashboard: http://127.0.0.1:18080</pre>
+    </section>
+  </main>
+  <script>
+    const health = document.getElementById("health");
+    const ready = document.getElementById("ready");
+    async function probe(path, el) {
+      try {
+        const res = await fetch("/api" + path);
+        const text = (await res.text()).trim();
+        el.textContent = res.ok ? text : (res.status + " " + text);
+        el.className = "stat " + (res.ok ? "ok" : "bad");
+      } catch (err) {
+        el.textContent = "indisponível";
+        el.className = "stat bad";
+      }
+    }
+    function tick() {
+      probe("/healthz", health);
+      probe("/readyz", ready);
+      document.getElementById("clock").textContent =
+        new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" }) + " BRT";
+    }
+    tick();
+    setInterval(tick, 3000);
+  </script>
+</body>
+</html>

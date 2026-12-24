@@ -149,6 +149,24 @@ def main():
     check_metrics()
     kafka_smoke()
     sqs_smoke()
+    dash = os.environ.get("LUMENMQ_DASHBOARD", "http://127.0.0.1:18080")
+    last = None
+    for _ in range(40):
+        try:
+            with urllib.request.urlopen(dash + "/", timeout=2) as r:
+                page = r.read().decode()
+                if r.status == 200 and "LumenMQ 0.3.0" in page:
+                    break
+                last = f"status={r.status}"
+        except Exception as e:
+            last = str(e)
+        time.sleep(0.25)
+    else:
+        raise SystemExit(f"dashboard did not become ready: {last}")
+    with urllib.request.urlopen(dash + "/api/healthz", timeout=5) as r:
+        body = r.read().decode()
+        if r.status != 200 or "ok" not in body:
+            raise SystemExit(f"dashboard health proxy failed: {r.status} {body}")
     print("compose smoke ok")
 
 

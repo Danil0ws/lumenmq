@@ -749,6 +749,8 @@ fn packaging_files_exist() {
         "docker-compose.yml",
         "deploy/compose/config.toml",
         "deploy/compose/smoke.py",
+        "deploy/dashboard/index.html",
+        "deploy/dashboard/server.py",
         ".github/workflows/docker-publish.yml",
     ] {
         let p = std::path::Path::new(root).join(rel);
