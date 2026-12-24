@@ -286,7 +286,183 @@ fn sqs_sns_http_flow() {
     assert!(r.contains("fanout-msg"), "{r}");
     // Admin
     assert!(http_get(19194, "/healthz").contains("ok"));
+    assert!(http_get(19194, "/readyz").contains("ready"));
     let m = http_get(19194, "/metrics");
     assert!(m.contains("lumenmq_produce_messages_total"), "{m}");
     assert!(m.contains("lumenmq_topics_total"));
+}
+
+fn kafka_frame(api: i16, version: i16, corr: i32, body: &[u8]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.i16(api);
+    w.i16(version);
+    w.i32(corr);
+    w.string("itest");
+    w.raw(body);
+    let mut out = (w.b.len() as i32).to_be_bytes().to_vec();
+    out.extend(w.b);
+    out
+}
+fn kafka_rpc(stream: &mut TcpStream, api: i16, version: i16, corr: i32, body: &[u8]) -> Vec<u8> {
+    stream
+        .write_all(&kafka_frame(api, version, corr, body))
+        .unwrap();
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).unwrap();
+    let n = i32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; n];
+    stream.read_exact(&mut buf).unwrap();
+    buf
+}
+
+#[test]
+fn kafka_sasl_required_and_empty_users_closed() {
+    let mut empty = temp_cfg("sasl-empty");
+    empty.listeners = vec![Listener {
+        name: "kafka".into(),
+        bind: "127.0.0.1:19393".into(),
+        protocol: "kafka".into(),
+        auth: "sasl".into(),
+        ..Default::default()
+    }];
+    assert!(lumenmq::serve(empty).is_err());
+
+    let mut cfg = temp_cfg("sasl");
+    cfg.listeners = vec![
+        Listener {
+            name: "kafka".into(),
+            bind: "127.0.0.1:19395".into(),
+            protocol: "kafka".into(),
+            auth: "sasl".into(),
+            ..Default::default()
+        },
+        Listener {
+            name: "admin".into(),
+            bind: "127.0.0.1:19396".into(),
+            protocol: "http".into(),
+            ..Default::default()
+        },
+    ];
+    cfg.sasl_users.insert("alice".into(), "wonderland".into());
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let mut s = TcpStream::connect("127.0.0.1:19395").unwrap();
+    let mut meta = Writer::default();
+    meta.i32(0);
+    let resp = kafka_rpc(&mut s, 3, 0, 1, &meta.b);
+    assert!(
+        resp.windows(2).any(|x| x == 58i16.to_be_bytes()),
+        "unauthenticated metadata must fail: {resp:?}"
+    );
+
+    let mut s = TcpStream::connect("127.0.0.1:19395").unwrap();
+    let mut hs = Writer::default();
+    hs.string("PLAIN");
+    let resp = kafka_rpc(&mut s, 17, 0, 2, &hs.b);
+    assert_eq!(i16::from_be_bytes(resp[4..6].try_into().unwrap()), 0);
+    let mut auth = Writer::default();
+    auth.bytes(b"\0alice\0wrong");
+    let resp = kafka_rpc(&mut s, 36, 0, 3, &auth.b);
+    assert_eq!(i16::from_be_bytes(resp[4..6].try_into().unwrap()), 58);
+
+    let mut s = TcpStream::connect("127.0.0.1:19395").unwrap();
+    let mut hs = Writer::default();
+    hs.string("PLAIN");
+    let _ = kafka_rpc(&mut s, 17, 0, 4, &hs.b);
+    let mut auth = Writer::default();
+    auth.bytes(b"\0alice\0wonderland");
+    let resp = kafka_rpc(&mut s, 36, 0, 5, &auth.b);
+    assert_eq!(i16::from_be_bytes(resp[4..6].try_into().unwrap()), 0);
+    let mut meta = Writer::default();
+    meta.i32(0);
+    let resp = kafka_rpc(&mut s, 3, 0, 6, &meta.b);
+    assert!(
+        !resp.windows(2).any(|x| x == 58i16.to_be_bytes()),
+        "authenticated metadata must succeed: {resp:?}"
+    );
+}
+
+#[test]
+fn kafka_metadata_advertises_configured_host() {
+    let mut cfg = temp_cfg("adv");
+    cfg.advertised_host = "mq.staging.test".into();
+    cfg.listeners = vec![Listener {
+        name: "kafka".into(),
+        bind: "0.0.0.0:19493".into(),
+        protocol: "kafka".into(),
+        ..Default::default()
+    }];
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut s = TcpStream::connect("127.0.0.1:19493").unwrap();
+    let mut meta = Writer::default();
+    meta.i32(0);
+    let resp = kafka_rpc(&mut s, 3, 0, 1, &meta.b);
+    let text = String::from_utf8_lossy(&resp);
+    assert!(text.contains("mq.staging.test"), "{text}");
+    assert!(!text.contains("127.0.0.1"), "{text}");
+}
+
+#[test]
+fn sqs_md5_and_ready_probe() {
+    let mut cfg = temp_cfg("md5");
+    cfg.listeners = vec![
+        Listener {
+            name: "aws".into(),
+            bind: "127.0.0.1:19693".into(),
+            protocol: "aws-http".into(),
+            ..Default::default()
+        },
+        Listener {
+            name: "admin".into(),
+            bind: "127.0.0.1:19694".into(),
+            protocol: "http".into(),
+            ..Default::default()
+        },
+    ];
+    let broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(http_get(19694, "/readyz").contains("200"));
+    http(
+        19693,
+        "Action=CreateQueue&QueueName=md5q&Version=2012-11-05",
+    );
+    let r = http(
+        19693,
+        "Action=SendMessage&QueueUrl=http://x/000000000000/md5q&MessageBody=hello-sqs",
+    );
+    assert!(
+        r.contains("ed617544a510d7a83f2d551dce6dd03c"),
+        "real MD5 required: {r}"
+    );
+    broker.begin_shutdown();
+    let ready = http_get(19694, "/readyz");
+    assert!(
+        ready.contains("503") || ready.contains("not ready"),
+        "{ready}"
+    );
+}
+
+#[test]
+fn queue_url_https_when_tls_flag() {
+    // Protocol helper is exercised through handle_aws https=true.
+    let cfg = temp_cfg("https-url");
+    let broker = Broker::open(cfg).unwrap();
+    let req = lumenmq::http_aws::HttpRequest {
+        method: "POST".into(),
+        path: "/".into(),
+        query: String::new(),
+        headers: vec![(
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        body: b"Action=CreateQueue&QueueName=secureq".to_vec(),
+    };
+    let (_st, _ct, body) =
+        lumenmq::http_aws::handle_aws(&broker, &req, "none", "mq.staging.test:8443", true);
+    assert!(
+        body.contains("https://mq.staging.test:8443/000000000000/secureq"),
+        "{body}"
+    );
 }

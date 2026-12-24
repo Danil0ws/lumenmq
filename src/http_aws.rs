@@ -122,17 +122,32 @@ fn name_from_arn(arn: &str) -> String {
     }
     arn.rsplit(':').next().unwrap_or(arn).to_string()
 }
-fn md5ish(s: &str) -> String {
+fn md5_body(s: &str) -> String {
+    crate::util::md5_hex(s.as_bytes())
+}
+fn queue_url(https: bool, host: &str, name: &str) -> String {
     format!(
-        "{:032x}",
-        fnv1a(s.as_bytes()) as u128 ^ ((fnv1a(s.as_bytes()) as u128) << 64)
+        "{}://{host}/000000000000/{name}",
+        if https { "https" } else { "http" }
     )
 }
 
 pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str, String) {
     match req.path.as_str() {
-        "/healthz" => (200, "text/plain", "ok\n".into()),
-        "/readyz" => (200, "text/plain", "ready\n".into()),
+        "/healthz" => {
+            if broker.shutting_down.load(Ordering::SeqCst) {
+                (503, "text/plain", "shutting down\n".into())
+            } else {
+                (200, "text/plain", "ok\n".into())
+            }
+        }
+        "/readyz" => {
+            if broker.is_ready() {
+                (200, "text/plain", "ready\n".into())
+            } else {
+                (503, "text/plain", "not ready\n".into())
+            }
+        }
         "/metrics" => {
             let topics = broker.topic_names();
             let parts: usize = topics
@@ -153,9 +168,8 @@ pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static s
             )
         }
         "/debug/vars" => {
-            if !broker.cfg.admin_token.is_empty()
-                && req.header("x-admin-token") != Some(broker.cfg.admin_token.as_str())
-            {
+            let token = broker.live_cfg().admin_token;
+            if !token.is_empty() && req.header("x-admin-token") != Some(token.as_str()) {
                 return (
                     401,
                     "application/json",
@@ -191,8 +205,9 @@ pub fn handle_aws(
     req: &HttpRequest,
     auth: &str,
     host: &str,
+    https: bool,
 ) -> (u16, &'static str, String) {
-    let out = handle_aws_inner(broker, req, auth, host);
+    let out = handle_aws_inner(broker, req, auth, host, https);
     broker.save_sqs();
     broker.add_span("aws", "");
     out
@@ -202,6 +217,7 @@ fn handle_aws_inner(
     req: &HttpRequest,
     auth: &str,
     host: &str,
+    https: bool,
 ) -> (u16, &'static str, String) {
     let trace = trace_id_from(req.header("traceparent"));
     if auth == "sigv4" {
@@ -214,7 +230,7 @@ fn handle_aws_inner(
                 headers: &req.headers,
                 body: &req.body,
             },
-            &broker.cfg.access_keys,
+            &broker.live_cfg().access_keys,
             now,
         ) {
             broker.metrics.sigv4_errors.fetch_add(1, Ordering::Relaxed);
@@ -376,11 +392,12 @@ fn handle_aws_inner(
                 (
                     200,
                     "application/x-amz-json-1.0",
-                    format!("{{\"QueueUrl\":\"http://{host}/000000000000/{name}\"}}"),
+                    format!("{{\"QueueUrl\":\"{}\"}}", queue_url(https, host, &name)),
                 )
             } else {
                 xml(format!(
-                    "<QueueUrl>http://{host}/000000000000/{name}</QueueUrl>"
+                    "<QueueUrl>{}</QueueUrl>",
+                    queue_url(https, host, &name)
                 ))
             }
         }
@@ -394,11 +411,12 @@ fn handle_aws_inner(
                 (
                     200,
                     "application/x-amz-json-1.0",
-                    format!("{{\"QueueUrl\":\"http://{host}/000000000000/{name}\"}}"),
+                    format!("{{\"QueueUrl\":\"{}\"}}", queue_url(https, host, &name)),
                 )
             } else {
                 xml(format!(
-                    "<QueueUrl>http://{host}/000000000000/{name}</QueueUrl>"
+                    "<QueueUrl>{}</QueueUrl>",
+                    queue_url(https, host, &name)
                 ))
             }
         }
@@ -412,7 +430,7 @@ fn handle_aws_inner(
                         "{{\"QueueUrls\":[{}]}}",
                         names
                             .iter()
-                            .map(|n| format!("\"http://{host}/000000000000/{n}\""))
+                            .map(|n| format!("\"{}\"", queue_url(https, host, n)))
                             .collect::<Vec<_>>()
                             .join(",")
                     ),
@@ -420,7 +438,7 @@ fn handle_aws_inner(
             } else {
                 xml(names
                     .iter()
-                    .map(|n| format!("<QueueUrl>http://{host}/000000000000/{n}</QueueUrl>"))
+                    .map(|n| format!("<QueueUrl>{}</QueueUrl>", queue_url(https, host, n)))
                     .collect())
             }
         }
@@ -495,14 +513,14 @@ fn handle_aws_inner(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             };
             if is_json {
-                let items: Vec<String> = msgs.iter().map(|m| format!("{{\"MessageId\":\"{}\",\"ReceiptHandle\":\"{}\",\"MD5OfBody\":\"{}\",\"Body\":\"{}\"}}", m.id, m.receipt, md5ish(&m.body), json_escape(&m.body))).collect();
+                let items: Vec<String> = msgs.iter().map(|m| format!("{{\"MessageId\":\"{}\",\"ReceiptHandle\":\"{}\",\"MD5OfBody\":\"{}\",\"Body\":\"{}\"}}", m.id, m.receipt, md5_body(&m.body), json_escape(&m.body))).collect();
                 (
                     200,
                     "application/x-amz-json-1.0",
                     format!("{{\"Messages\":[{}]}}", items.join(",")),
                 )
             } else {
-                xml(msgs.iter().map(|m| format!("<Message><MessageId>{}</MessageId><ReceiptHandle>{}</ReceiptHandle><MD5OfBody>{}</MD5OfBody><Body>{}</Body></Message>", m.id, m.receipt, md5ish(&m.body), xml_escape(&m.body))).collect())
+                xml(msgs.iter().map(|m| format!("<Message><MessageId>{}</MessageId><ReceiptHandle>{}</ReceiptHandle><MD5OfBody>{}</MD5OfBody><Body>{}</Body></Message>", m.id, m.receipt, md5_body(&m.body), xml_escape(&m.body))).collect())
             }
         }
         "DeleteMessage" => {
@@ -755,7 +773,7 @@ fn sqs_send(
     delay_secs: i64,
 ) -> (String, String) {
     let id = broker.next_id("sqs");
-    let md5 = md5ish(&body);
+    let md5 = md5_body(&body);
     let _ = broker.produce(
         &format!("sqs-{queue}"),
         if group.is_empty() {

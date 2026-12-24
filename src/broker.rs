@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Topic {
     pub name: String,
@@ -98,6 +98,9 @@ impl Default for RaftState {
 }
 pub struct Broker {
     pub cfg: Config,
+    pub live: RwLock<Config>,
+    pub ready: AtomicBool,
+    pub shutting_down: AtomicBool,
     pub data_dir: PathBuf,
     pub topics: Mutex<HashMap<String, Arc<Topic>>>,
     pub offsets: Mutex<HashMap<(String, String, i32), i64>>,
@@ -121,7 +124,10 @@ impl Broker {
         fs::create_dir_all(data_dir.join("topics"))?;
         fs::create_dir_all(data_dir.join("offsets"))?;
         let b = Arc::new(Self {
+            live: RwLock::new(cfg.clone()),
             cfg,
+            ready: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             data_dir,
             topics: Mutex::new(HashMap::new()),
             offsets: Mutex::new(HashMap::new()),
@@ -471,6 +477,60 @@ impl Broker {
                 p.lock().unwrap().sync();
             }
         }
+    }
+    pub fn flush_durable(&self) {
+        self.flush_all();
+        self.save_sqs();
+        self.save_sns();
+        self.save_acls();
+    }
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+    }
+    pub fn begin_shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.ready.store(false, Ordering::SeqCst);
+        crate::obs::log("info", "broker", "flushing durable state", "");
+        self.flush_durable();
+    }
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst) && !self.shutting_down.load(Ordering::SeqCst)
+    }
+    pub fn live_cfg(&self) -> Config {
+        self.live.read().unwrap().clone()
+    }
+    pub fn listener_named(&self, name: &str) -> Option<crate::config::Listener> {
+        self.live
+            .read()
+            .unwrap()
+            .listeners
+            .iter()
+            .find(|l| l.name == name)
+            .cloned()
+    }
+    pub fn reload_from_disk(&self) -> Result<Vec<String>, String> {
+        let path = {
+            let live = self.live.read().unwrap();
+            if live.config_path.is_empty() {
+                self.cfg.config_path.clone()
+            } else {
+                live.config_path.clone()
+            }
+        };
+        if path.is_empty() {
+            return Err("no config path".into());
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut incoming = crate::config::parse(&text);
+        incoming.config_path = path;
+        let mut live = self.live.write().unwrap();
+        let notes = crate::config::apply_reload(&mut live, &incoming);
+        if !live.log_level.is_empty() {
+            crate::obs::set_log_level(&live.log_level);
+        }
+        Ok(notes)
     }
     pub fn gc_all(&self) {
         for t in self.topics.lock().unwrap().values() {

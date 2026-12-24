@@ -94,10 +94,10 @@ impl Metrics {
     }
 }
 
-static LOG_LEVEL: OnceLock<u8> = OnceLock::new();
-pub fn init_log() {
-    let v = std::env::var("LUMENMQ_LOG").unwrap_or_else(|_| "info".into());
-    let lvl = if v.contains("trace") {
+static LOG_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+static LOG_INIT: OnceLock<()> = OnceLock::new();
+fn parse_level(v: &str) -> u8 {
+    if v.contains("trace") {
         4
     } else if v.contains("debug") {
         3
@@ -107,8 +107,18 @@ pub fn init_log() {
         0
     } else {
         2
-    };
-    let _ = LOG_LEVEL.set(lvl);
+    }
+}
+pub fn set_log_level(v: &str) {
+    if v.is_empty() {
+        return;
+    }
+    LOG_LEVEL.store(parse_level(v), std::sync::atomic::Ordering::Relaxed);
+}
+pub fn init_log() {
+    let _ = LOG_INIT.set(());
+    let v = std::env::var("LUMENMQ_LOG").unwrap_or_else(|_| "info".into());
+    LOG_LEVEL.store(parse_level(&v), std::sync::atomic::Ordering::Relaxed);
 }
 pub fn log(level: &str, component: &str, msg: &str, trace_id: &str) {
     let want = match level {
@@ -118,7 +128,8 @@ pub fn log(level: &str, component: &str, msg: &str, trace_id: &str) {
         "debug" => 3,
         _ => 4,
     };
-    if want > *LOG_LEVEL.get_or_init(|| 2) {
+    let _ = LOG_INIT.get();
+    if want > LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     eprintln!("{{\"ts\":{},\"level\":\"{level}\",\"component\":\"{component}\",\"msg\":\"{}\",\"trace_id\":\"{trace_id}\"}}", now_ms(), json_escape(msg));

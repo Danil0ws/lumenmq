@@ -85,13 +85,14 @@ def main():
     extra='smtp_host = "127.0.0.1"\nsmtp_port = 12525\nsmtp_from = "lumenmq@test"\notlp_endpoint = "http://127.0.0.1:14318/v1/traces"\n'
     proc=start(d,extra=extra)
     bs="127.0.0.1:19093"
+    sasl=dict(security_protocol="SASL_PLAINTEXT",sasl_mechanism="PLAIN",sasl_plain_username="alice",sasl_plain_password="wonderland")
     try:
         def compression():
             from kafka import KafkaProducer,KafkaConsumer
             for codec in ("gzip","snappy","lz4"):
-                pr=KafkaProducer(bootstrap_servers=bs,compression_type=codec,acks="all")
+                pr=KafkaProducer(bootstrap_servers=bs,compression_type=codec,acks="all",**sasl)
                 pr.send(f"comp-{codec}",value=(codec+"-payload-"*20).encode()).get(timeout=10); pr.close()
-                c=KafkaConsumer(f"comp-{codec}",bootstrap_servers=bs,group_id=f"g-{codec}",auto_offset_reset="earliest",consumer_timeout_ms=5000)
+                c=KafkaConsumer(f"comp-{codec}",bootstrap_servers=bs,group_id=f"g-{codec}",auto_offset_reset="earliest",consumer_timeout_ms=5000,**sasl)
                 got=[m.value.decode() for m in c]; c.close()
                 assert got and got[0].startswith(codec+"-payload"), (codec,got)
         check("kafka compression gzip/snappy/lz4",compression)
@@ -107,27 +108,27 @@ def main():
         check("kafka SCRAM-SHA-256 ok+reject",scram)
         def txn():
             from kafka import KafkaProducer,KafkaConsumer
-            pr=KafkaProducer(bootstrap_servers=bs,transactional_id="txn-1",acks="all")
+            pr=KafkaProducer(bootstrap_servers=bs,transactional_id="txn-1",acks="all",**sasl)
             pr.init_transactions(); pr.begin_transaction()
             pr.send("txn-topic",value=b"committed-1").get(timeout=10); pr.commit_transaction(); pr.close()
-            pr=KafkaProducer(bootstrap_servers=bs,transactional_id="txn-1",acks="all")
+            pr=KafkaProducer(bootstrap_servers=bs,transactional_id="txn-1",acks="all",**sasl)
             pr.init_transactions(); pr.begin_transaction()
             pr.send("txn-topic",value=b"aborted-1").get(timeout=10); pr.abort_transaction(); pr.close()
-            c=KafkaConsumer("txn-topic",bootstrap_servers=bs,group_id="g-txn",auto_offset_reset="earliest",consumer_timeout_ms=5000,isolation_level="read_committed")
+            c=KafkaConsumer("txn-topic",bootstrap_servers=bs,group_id="g-txn",auto_offset_reset="earliest",consumer_timeout_ms=5000,isolation_level="read_committed",**sasl)
             got=[m.value.decode() for m in c]; c.close()
             assert got==["committed-1"],got
         check("kafka transactions commit/abort read_committed",txn)
         def acl_coop():
             from kafka import KafkaAdminClient,KafkaConsumer,KafkaProducer
             from kafka.admin import ACL,ResourcePattern,ResourceType,ACLOperation,ACLPermissionType
-            a=KafkaAdminClient(bootstrap_servers=bs)
+            a=KafkaAdminClient(bootstrap_servers=bs,**sasl)
             acl=ACL(principal="User:alice",host="*",operation=ACLOperation.READ,permission_type=ACLPermissionType.ALLOW,resource_pattern=ResourcePattern(ResourceType.TOPIC,"acl-topic"))
             a.create_acls([acl])
             found=a.describe_acls(acl)
             assert len(found)>=1,found
             a.delete_acls([acl]); a.close()
-            pr=KafkaProducer(bootstrap_servers=bs); pr.send("coop-topic",value=b"x").get(timeout=10); pr.close()
-            c=KafkaConsumer("coop-topic",bootstrap_servers=bs,group_id="g-coop",auto_offset_reset="earliest",consumer_timeout_ms=5000,partition_assignment_strategy=[__import__("kafka.coordinator.assignors.sticky.sticky_assignor",fromlist=["StickyPartitionAssignor"]).StickyPartitionAssignor])
+            pr=KafkaProducer(bootstrap_servers=bs,**sasl); pr.send("coop-topic",value=b"x").get(timeout=10); pr.close()
+            c=KafkaConsumer("coop-topic",bootstrap_servers=bs,group_id="g-coop",auto_offset_reset="earliest",consumer_timeout_ms=5000,partition_assignment_strategy=[__import__("kafka.coordinator.assignors.sticky.sticky_assignor",fromlist=["StickyPartitionAssignor"]).StickyPartitionAssignor],**sasl)
             got=[m.value for m in c]; c.close(); assert got==[b"x"],got
         check("kafka ACL create/describe/delete + sticky assignor",acl_coop)
         def sqs_sns_smtp():
