@@ -1,0 +1,42 @@
+name: lumenmq-compose
+
+# Release branch image. Override with LUMENMQ_IMAGE or rebuild:
+# docker compose up -d --build
+services:
+  lumenmq:
+    build: .
+    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b}
+    pull_policy: missing
+    restart: unless-stopped
+    ports:
+      - "19090:9090"
+      - "19093:9093"
+      - "18443:8443"
+      - "18080:8080"
+    volumes:
+      - lumenmq-data:/var/lib/lumenmq
+      - ./deploy/compose/config.toml:/etc/lumenmq/config.toml:ro
+
+  dashboard:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    network_mode: "service:lumenmq"
+    working_dir: /srv
+    command: ["python", "server.py"]
+    environment:
+      LUMENMQ_ADMIN: http://127.0.0.1:9090
+      LUMENMQ_ADMIN_TOKEN: compose-admin-token
+      LUMENMQ_KAFKA: 127.0.0.1:9093
+      LUMENMQ_AWS: http://127.0.0.1:8443
+      LUMENMQ_NATIVE: 127.0.0.1:9092
+      LUMENMQ_AKID: AKIDCOMPOSE
+      LUMENMQ_SECRET: compose-aws-secret
+      LUMENMQ_SASL_USER: lumen
+      LUMENMQ_SASL_PASS: compose-sasl-secret
+    volumes:
+      - ./deploy/dashboard:/srv:ro
+    depends_on:
+      - lumenmq
+
+volumes:
+  lumenmq-data:

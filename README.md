@@ -55,6 +55,44 @@ segredos reais (substitua os `CHANGE_ME_*` de `config.staging.toml`) e os
 certificados em `/etc/lumenmq/tls`. `SIGTERM` faz flush do estado durável
 antes de sair.
 
+Imagens publicadas no GitHub Container Registry, na mesma branch do código:
+
+```bash
+docker pull ghcr.io/danil0ws/lumenmq:cursor-docker-compose-ci-246b
+```
+
+A tag da branch e a tag `sha-<commit>` apontam para o mesmo digest.
+Em `main` a tag publicada é `latest`. Tags `v*` também são publicadas.
+
+### Docker Compose de teste
+
+Na branch `cursor/v0.3-release-246b`, versão `0.3.0`, tag Git `v0.3.0`:
+
+```bash
+docker compose pull
+docker compose up -d
+python3 deploy/compose/smoke.py
+```
+
+O playground fica em `http://127.0.0.1:18080`. Ele mostra a versão, a
+branch, as tags da imagem, consulta `/healthz` e `/readyz`, e executa as
+funções do broker: admin, protocolo nativo, Kafka SASL, SQS e SNS.
+O compose usa `ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b` e o
+config `deploy/compose/config.toml`: admin em `127.0.0.1:19090`, Kafka SASL
+em `127.0.0.1:19093` e SQS SigV4 em `127.0.0.1:18443`. Os segredos desse
+arquivo valem só para o stack local de teste. Para reconstruir a imagem
+localmente: `docker compose up -d --build`.
+
+Exemplo para repetir o fluxo de branch com versão e tags:
+
+```bash
+git checkout -b cursor/v0.3-release-246b
+# version = "0.3.0" em Cargo.toml
+git push -u origin cursor/v0.3-release-246b
+git tag -a v0.3.0 -m "LumenMQ 0.3.0"
+git push origin v0.3.0
+```
+
 ### systemd
 
 ```bash
