@@ -294,17 +294,31 @@ pub fn handle_vote(
     broker.save_raft();
     out
 }
+fn election_timeout_ms(id: i64, term: u64) -> i64 {
+    // Stagger by node id and add a term-dependent jitter so a split vote
+    // does not retry in lockstep. last_heartbeat_ms starts at 0, so the
+    // caller must seed it before the first timeout check.
+    let jitter =
+        ((id.unsigned_abs().wrapping_mul(1103515245) ^ term.wrapping_mul(12345)) % 200) as i64;
+    800 + id * 250 + jitter
+}
 pub fn run(broker: Arc<Broker>) {
     let id = broker.cfg.raft_id as i64;
     let peers = peers(&broker);
     let need = majority(&broker);
     let token = broker.cfg.raft_token.as_bytes().to_vec();
+    {
+        let mut r = broker.raft.lock().unwrap();
+        if r.last_heartbeat_ms == 0 {
+            r.last_heartbeat_ms = now_ms();
+        }
+    }
     loop {
         std::thread::sleep(Duration::from_millis(150));
         apply_committed(&broker);
-        let (leader, last_hb) = {
+        let (leader, last_hb, term_now) = {
             let r = broker.raft.lock().unwrap();
-            (r.leader, r.last_heartbeat_ms)
+            (r.leader, r.last_heartbeat_ms, r.term)
         };
         if leader == id {
             let term = broker.raft.lock().unwrap().term;
@@ -321,13 +335,14 @@ pub fn run(broker: Arc<Broker>) {
             broker.raft.lock().unwrap().last_heartbeat_ms = now_ms();
             continue;
         }
-        if now_ms() - last_hb > 800 + id * 250 {
+        if now_ms() - last_hb > election_timeout_ms(id, term_now) {
             let (last_index, last_term) = last_index_term(&broker);
             let term = {
                 let mut r = broker.raft.lock().unwrap();
                 r.term += 1;
                 r.voted_for = id;
                 r.leader = -1;
+                r.last_heartbeat_ms = now_ms();
                 r.term
             };
             broker.save_raft();
@@ -345,20 +360,22 @@ pub fn run(broker: Arc<Broker>) {
             }
             if votes >= need {
                 let mut r = broker.raft.lock().unwrap();
-                r.leader = id;
-                r.last_heartbeat_ms = now_ms();
-                let next = r.log_len + 1;
-                for peer in &peers {
-                    r.next_index.insert(peer.clone(), next.max(1));
+                if r.term == term {
+                    r.leader = id;
+                    r.last_heartbeat_ms = now_ms();
+                    let next = r.log_len + 1;
+                    for peer in &peers {
+                        r.next_index.insert(peer.clone(), next.max(1));
+                    }
+                    drop(r);
+                    broker.save_raft();
+                    crate::obs::log(
+                        "info",
+                        "raft",
+                        &format!("elected leader term={term} votes={votes}"),
+                        "",
+                    );
                 }
-                drop(r);
-                broker.save_raft();
-                crate::obs::log(
-                    "info",
-                    "raft",
-                    &format!("elected leader term={term} votes={votes}"),
-                    "",
-                );
             }
         }
     }

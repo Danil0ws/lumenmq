@@ -1,0 +1,17 @@
+name: lumenmq-compose
+
+services:
+  lumenmq:
+    build: .
+    image: ${LUMENMQ_IMAGE:-lumenmq:compose}
+    restart: unless-stopped
+    ports:
+      - "19090:9090"
+      - "19093:9093"
+      - "18443:8443"
+    volumes:
+      - lumenmq-data:/var/lib/lumenmq
+      - ./deploy/compose/config.toml:/etc/lumenmq/config.toml:ro
+
+volumes:
+  lumenmq-data:

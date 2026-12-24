@@ -1,0 +1,52 @@
+# Local Docker Compose profile. Secrets below are only for this test stack.
+# Do not reuse them outside a developer machine.
+
+data_dir = "/var/lib/lumenmq"
+workers = 2
+segment_bytes = 16777216
+flush_interval_ms = 100
+flush_bytes = 1048576
+max_connections = 256
+retention_ms = 604800000
+max_pending_bytes = 16777216
+fsync_on_produce = false
+region = "us-east-1"
+advertised_host = "127.0.0.1"
+log_level = "info"
+admin_token = "compose-admin-token"
+
+[[listeners]]
+name = "native"
+bind = "127.0.0.1:9092"
+protocol = "lumen"
+tls = "off"
+auth = "none"
+
+[[listeners]]
+name = "kafka"
+bind = "0.0.0.0:9093"
+protocol = "kafka"
+tls = "off"
+auth = "sasl"
+advertise = "127.0.0.1:9093"
+
+[[listeners]]
+name = "aws"
+bind = "0.0.0.0:8443"
+protocol = "aws-http"
+tls = "off"
+auth = "sigv4"
+advertise = "127.0.0.1:8443"
+
+[[listeners]]
+name = "admin"
+bind = "0.0.0.0:9090"
+protocol = "http"
+tls = "off"
+auth = "none"
+
+[sasl_users]
+lumen = "compose-sasl-secret"
+
+[access_keys]
+AKIDCOMPOSE = "compose-aws-secret"

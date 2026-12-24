@@ -746,6 +746,10 @@ fn packaging_files_exist() {
         "Dockerfile",
         "config.staging.toml",
         "packaging/lumenmq.service",
+        "docker-compose.yml",
+        "deploy/compose/config.toml",
+        "deploy/compose/smoke.py",
+        ".github/workflows/docker-publish.yml",
     ] {
         let p = std::path::Path::new(root).join(rel);
         assert!(p.is_file(), "missing {rel}");
@@ -1143,19 +1147,26 @@ fn raft_leader_replicates_and_follower_rejects_produce() {
     }
     let _a = lumenmq::serve(node(1, 19992, 19982, "raft-a")).unwrap();
     let _b = lumenmq::serve(node(2, 19982, 19992, "raft-b")).unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
     let mut ok_port = 0u16;
     let mut err_port = 0u16;
-    for port in [19992u16, 19982] {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        lumenmq::native::write_frame(&mut s, "PRODUCE raft-t 0 1", b"kmsg").unwrap();
-        let (h, _) = lumenmq::native::read_frame(&mut s).unwrap().unwrap();
-        if h.starts_with("OK") {
-            ok_port = port;
-        } else {
-            assert!(h.contains("not leader"), "{h}");
-            err_port = port;
+    for _ in 0..40 {
+        ok_port = 0;
+        err_port = 0;
+        for port in [19992u16, 19982] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            lumenmq::native::write_frame(&mut s, "PRODUCE raft-t 0 1", b"kmsg").unwrap();
+            let (h, _) = lumenmq::native::read_frame(&mut s).unwrap().unwrap();
+            if h.starts_with("OK") {
+                ok_port = port;
+            } else {
+                assert!(h.contains("not leader"), "{h}");
+                err_port = port;
+            }
         }
+        if ok_port != 0 && err_port != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
     assert!(ok_port != 0 && err_port != 0, "one leader and one follower");
     std::thread::sleep(std::time::Duration::from_millis(400));

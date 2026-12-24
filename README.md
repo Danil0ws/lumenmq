@@ -55,6 +55,27 @@ segredos reais (substitua os `CHANGE_ME_*` de `config.staging.toml`) e os
 certificados em `/etc/lumenmq/tls`. `SIGTERM` faz flush do estado durável
 antes de sair.
 
+Imagens publicadas no GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/danil0ws/lumenmq:latest
+```
+
+Tags: `latest` em `main`, o nome da branch, o SHA curto e tags `v*`.
+
+### Docker Compose de teste
+
+```bash
+docker compose up -d --build
+python3 deploy/compose/smoke.py
+docker compose down -v
+```
+
+O compose sobe um nó com `deploy/compose/config.toml`: admin em
+`127.0.0.1:19090`, Kafka SASL em `127.0.0.1:19093` e SQS SigV4 em
+`127.0.0.1:18443`. Os segredos desse arquivo valem só para o stack local
+de teste.
+
 ### systemd
 
 ```bash

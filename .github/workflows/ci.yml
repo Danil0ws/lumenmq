@@ -117,4 +117,13 @@ jobs:
           docker logs lumenmq-ci || true
           docker rm -f lumenmq-ci || true
           exit 1
+      - name: compose stack smoke
+        run: |
+          docker compose up -d --build
+          python3 deploy/compose/smoke.py
+          docker compose down -v
+        env:
+          LUMENMQ_ADMIN: http://127.0.0.1:19090
+          LUMENMQ_KAFKA: 127.0.0.1:19093
+          LUMENMQ_AWS: http://127.0.0.1:18443
 
