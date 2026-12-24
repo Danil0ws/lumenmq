@@ -76,7 +76,7 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 produce: 50000 msgs (256B) em 0.506s = 98.902 msgs/s   (in-process, 1 partição)
 fetch:   50000 msgs em 0.252s        = 198.039 msgs/s  (batch 100)
 binário: 2.4 MB · RSS ocioso: ~3.3 MB
-1k conexões ociosas: RSS 19 MB · fetch p50 0.48 ms · p99 2.71 ms (tests-real/bench_1k.py)
+1k conexões ociosas: RSS 19–20 MB · fetch p50 0.16–0.19 ms · p99 0.29–0.46 ms (tests-real/bench_1k.py, 3 execuções)
 ```
 
 Reproduzir: `cargo run --release --example bench`.
@@ -99,7 +99,7 @@ Reproduzir: `cargo run --release --example bench`.
 | Raft/replicação | Subset: eleição+heartbeat+replicação de produce; sem log-matching/truncamento de conflito, membership ou snapshot |
 | OTLP export | OTLP/HTTP JSON (spans produce/aws); sem gRPC, sem amostragem |
 | sendfile zero-copy | `FETCH_SENDFILE` nativo; fetch Kafka continua via buffer (framing) |
-| Orçamentos RAM/CPU | RSS ocioso ~3.3 MB; 1k conexões RSS 19 MB, fetch p99 2.71 ms medidos |
+| Orçamentos RAM/CPU | RSS ocioso ~3.3 MB; 1k conexões RSS 19–20 MB, fetch p99 0.29–0.46 ms medidos |
 | SNI/CRL/OCSP | SNI multi-cert e CRL testados com openssl; OCSP staple carregado de arquivo DER (resposta real do responder é responsabilidade do operador) |
 
 ## Testes
@@ -119,6 +119,18 @@ Cobertura: storage+recovery com cauda corrompida, protocolo nativo via TCP,
 RecordBatch round-trip 1000 registros, APIs Kafka produce/fetch/metadata/grupo,
 SQS visibility/delete, SNS→SQS fanout, métricas/health, SigV4
 (válido/adulterado/janela), config parser, CRC32/CRC32C conhecidos.
+
+## Validação v0.2 (clientes reais)
+
+LumenMQ v0.2 validado com clientes reais
+
+- kafka-python + boto3: 6/6; extras 9/9; TLS/SNI/mTLS/CRL 4/4; cargo 17/17; CI verde
+- 1k conexões: RSS 19–20 MB, fetch p99 0,29–0,46 ms
+- Implementados: transações subset, ACLs, sticky, gzip/snappy/lz4, SCRAM, versões flexíveis, SNS email, SQS persistente, Raft subset, OTLP, sendfile, SNI/CRL
+
+Parcial honesto: zstd, Streams não testado, ACL sem enforcement, Raft sem snapshot/membership, librdkafka/Java não testados.
+
+O p99 de 2,71 ms citado antes não se reproduziu nesta revalidação; os números acima são os medidos de novo em `tests-real/bench_1k.py`.
 
 ## Roadmap v0.3
 
