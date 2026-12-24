@@ -28,12 +28,13 @@ jobs:
       - name: kafka-clients jars for the Java smoke test
         run: |
           mkdir -p /tmp/kafka-java
-          curl -fsSL -o /tmp/kafka-java/kafka-clients.jar https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.8.1/kafka-clients-3.8.1.jar
-          curl -fsSL -o /tmp/kafka-java/slf4j-api.jar https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar
-          curl -fsSL -o /tmp/kafka-java/slf4j-nop.jar https://repo1.maven.org/maven2/org/slf4j/slf4j-nop/2.0.16/slf4j-nop-2.0.16.jar
-          curl -fsSL -o /tmp/kafka-java/lz4.jar https://repo1.maven.org/maven2/org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.jar
-          curl -fsSL -o /tmp/kafka-java/snappy.jar https://repo1.maven.org/maven2/org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.jar
-          curl -fsSL -o /tmp/kafka-java/zstd.jar https://repo1.maven.org/maven2/com/github/luben/zstd-jni/1.5.6-4/zstd-jni-1.5.6-4.jar
+          fetch() { curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$1" "$2"; }
+          fetch /tmp/kafka-java/kafka-clients.jar https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.8.1/kafka-clients-3.8.1.jar
+          fetch /tmp/kafka-java/slf4j-api.jar https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar
+          fetch /tmp/kafka-java/slf4j-nop.jar https://repo1.maven.org/maven2/org/slf4j/slf4j-nop/2.0.16/slf4j-nop-2.0.16.jar
+          fetch /tmp/kafka-java/lz4.jar https://repo1.maven.org/maven2/org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.jar
+          fetch /tmp/kafka-java/snappy.jar https://repo1.maven.org/maven2/org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.jar
+          fetch /tmp/kafka-java/zstd.jar https://repo1.maven.org/maven2/com/github/luben/zstd-jni/1.5.6-4/zstd-jni-1.5.6-4.jar
       - run: python tests-real/test_real_clients.py
       - run: python tests-real/test_extras.py
       - run: python tests-real/test_alt_clients.py
