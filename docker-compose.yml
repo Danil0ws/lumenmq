@@ -1,9 +1,12 @@
 name: lumenmq-compose
 
+# Default image is the GHCR tag of this branch. Override with LUMENMQ_IMAGE
+# or rebuild locally: docker compose up -d --build
 services:
   lumenmq:
     build: .
-    image: ${LUMENMQ_IMAGE:-lumenmq:compose}
+    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-docker-compose-ci-246b}
+    pull_policy: missing
     restart: unless-stopped
     ports:
       - "19090:9090"

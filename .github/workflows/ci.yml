@@ -122,6 +122,20 @@ jobs:
           docker compose up -d --build
           python3 deploy/compose/smoke.py
           docker compose down -v
+          image="ghcr.io/danil0ws/lumenmq:${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          for i in $(seq 1 36); do
+            if docker pull "$image"; then
+              break
+            fi
+            if [ "$i" -eq 36 ]; then
+              echo "branch image not published: $image"
+              exit 1
+            fi
+            sleep 10
+          done
+          LUMENMQ_IMAGE="$image" docker compose up -d --no-build --pull always
+          python3 deploy/compose/smoke.py
+          docker compose down -v
         env:
           LUMENMQ_ADMIN: http://127.0.0.1:19090
           LUMENMQ_KAFKA: 127.0.0.1:19093

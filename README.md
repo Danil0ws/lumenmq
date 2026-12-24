@@ -55,26 +55,31 @@ segredos reais (substitua os `CHANGE_ME_*` de `config.staging.toml`) e os
 certificados em `/etc/lumenmq/tls`. `SIGTERM` faz flush do estado durável
 antes de sair.
 
-Imagens publicadas no GitHub Container Registry:
+Imagens publicadas no GitHub Container Registry, na mesma branch do código:
 
 ```bash
-docker pull ghcr.io/danil0ws/lumenmq:latest
+docker pull ghcr.io/danil0ws/lumenmq:cursor-docker-compose-ci-246b
 ```
 
-Tags: `latest` em `main`, o nome da branch, o SHA curto e tags `v*`.
+A tag da branch e a tag `sha-<commit>` apontam para o mesmo digest.
+Em `main` a tag publicada é `latest`. Tags `v*` também são publicadas.
 
 ### Docker Compose de teste
 
+Na branch `cursor/docker-compose-ci-246b`:
+
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 python3 deploy/compose/smoke.py
 docker compose down -v
 ```
 
-O compose sobe um nó com `deploy/compose/config.toml`: admin em
-`127.0.0.1:19090`, Kafka SASL em `127.0.0.1:19093` e SQS SigV4 em
-`127.0.0.1:18443`. Os segredos desse arquivo valem só para o stack local
-de teste.
+O compose usa `ghcr.io/danil0ws/lumenmq:cursor-docker-compose-ci-246b` e o
+config `deploy/compose/config.toml`: admin em `127.0.0.1:19090`, Kafka SASL
+em `127.0.0.1:19093` e SQS SigV4 em `127.0.0.1:18443`. Os segredos desse
+arquivo valem só para o stack local de teste. Para reconstruir a imagem
+localmente: `docker compose up -d --build`.
 
 ### systemd
 
