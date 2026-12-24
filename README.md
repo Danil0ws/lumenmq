@@ -74,8 +74,9 @@ docker compose up -d
 python3 deploy/compose/smoke.py
 ```
 
-O dashboard de exemplo fica em `http://127.0.0.1:18080`. Ele mostra a
-versão, a branch, as tags da imagem e consulta `/healthz` e `/readyz`.
+O playground fica em `http://127.0.0.1:18080`. Ele mostra a versão, a
+branch, as tags da imagem, consulta `/healthz` e `/readyz`, e executa as
+funções do broker: admin, protocolo nativo, Kafka SASL, SQS e SNS.
 O compose usa `ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b` e o
 config `deploy/compose/config.toml`: admin em `127.0.0.1:19090`, Kafka SASL
 em `127.0.0.1:19093` e SQS SigV4 em `127.0.0.1:18443`. Os segredos desse

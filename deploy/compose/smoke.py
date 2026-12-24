@@ -2,6 +2,7 @@
 """Smoke the Compose stack: admin health, Kafka SASL, SQS CreateQueue."""
 import hashlib
 import hmac
+import json
 import os
 import socket
 import struct
@@ -155,7 +156,7 @@ def main():
         try:
             with urllib.request.urlopen(dash + "/", timeout=2) as r:
                 page = r.read().decode()
-                if r.status == 200 and "LumenMQ 0.3.0" in page:
+                if r.status == 200 and "LumenMQ 0.3.0" in page and "Playground" in page:
                     break
                 last = f"status={r.status}"
         except Exception as e:
@@ -167,7 +168,56 @@ def main():
         body = r.read().decode()
         if r.status != 200 or "ok" not in body:
             raise SystemExit(f"dashboard health proxy failed: {r.status} {body}")
+    playground_smoke(dash)
     print("compose smoke ok")
+
+
+def play(dash, area, action, params=None):
+    payload = json.dumps({"area": area, "action": action, "params": params or {}}).encode()
+    req = urllib.request.Request(
+        dash + "/api/play",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read().decode())
+    if not data.get("ok"):
+        raise SystemExit(f"playground {area}.{action} failed: {data}")
+    return data["result"]
+
+
+def playground_smoke(dash):
+    play(dash, "admin", "healthz")
+    play(dash, "admin", "metrics")
+    play(dash, "native", "ping")
+    play(dash, "native", "create", {"topic": "play-native", "partitions": 1})
+    play(dash, "native", "produce", {"topic": "play-native", "partition": 0, "key": "k", "value": "native-ok"})
+    fetched = play(dash, "native", "fetch", {"topic": "play-native", "partition": 0, "offset": 0, "max": 10})
+    if not any(rec.get("value") == "native-ok" for rec in fetched.get("records", [])):
+        raise SystemExit(f"native fetch missed record: {fetched}")
+    play(dash, "kafka", "sasl")
+    play(dash, "kafka", "create_topic", {"topic": "play-kafka", "partitions": 1})
+    produced = play(dash, "kafka", "produce", {"topic": "play-kafka", "partition": 0, "key": "k", "value": "kafka-ok"})
+    if produced.get("error") not in (0, None):
+        raise SystemExit(f"kafka produce failed: {produced}")
+    fetched = play(dash, "kafka", "fetch", {"topic": "play-kafka", "partition": 0, "offset": 0})
+    if not any(rec.get("value") == "kafka-ok" for rec in fetched.get("records", [])):
+        raise SystemExit(f"kafka fetch missed record: {fetched}")
+    play(dash, "sqs", "CreateQueue", {"QueueName": "play-sqs"})
+    play(dash, "sqs", "SendMessage", {"QueueName": "play-sqs", "QueueUrl": AWS + "/play-sqs", "MessageBody": "sqs-ok"})
+    received = play(dash, "sqs", "ReceiveMessage", {"QueueName": "play-sqs", "QueueUrl": AWS + "/play-sqs", "MaxNumberOfMessages": 1, "WaitTimeSeconds": 1})
+    if "sqs-ok" not in received.get("body", ""):
+        raise SystemExit(f"sqs receive missed body: {received}")
+    created = play(dash, "sns", "CreateTopic", {"Name": "play-sns"})
+    arn = "arn:aws:sns:us-east-1:000000000000:play-sns"
+    if "play-sns" not in created.get("body", ""):
+        raise SystemExit(f"sns create failed: {created}")
+    play(dash, "sns", "Subscribe", {"TopicArn": arn, "Protocol": "sqs", "Endpoint": "play-sqs"})
+    play(dash, "sns", "Publish", {"TopicArn": arn, "Message": "sns-ok", "Subject": "play"})
+    listed = play(dash, "sns", "ListTopics")
+    if "play-sns" not in listed.get("body", ""):
+        raise SystemExit(f"sns list missed topic: {listed}")
 
 
 if __name__ == "__main__":

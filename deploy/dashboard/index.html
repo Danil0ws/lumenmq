@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LumenMQ 0.3.0</title>
+  <title>LumenMQ 0.3.0 playground</title>
   <style>
     :root {
       --bg: #101418;
@@ -14,6 +14,7 @@
       --ok: #3dbe7a;
       --wait: #d6a23a;
       --bad: #d46565;
+      --accent: #6cb6ff;
     }
     * { box-sizing: border-box; }
     body {
@@ -22,7 +23,7 @@
       background: var(--bg);
       color: var(--text);
     }
-    header, main { max-width: 980px; margin: 0 auto; padding: 24px; }
+    header, main { max-width: 1100px; margin: 0 auto; padding: 24px; }
     header { display: flex; justify-content: space-between; gap: 16px; align-items: end; }
     h1 { margin: 0; font-size: 28px; font-weight: 650; }
     h2 { margin: 0 0 12px; font-size: 16px; }
@@ -41,19 +42,35 @@
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
     th { color: var(--muted); font-weight: 550; width: 34%; }
-    code, pre {
+    code, pre, textarea, input, select, button {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 13px;
     }
-    pre {
+    pre, textarea {
       background: #0c1014;
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 12px;
       overflow: auto;
+      color: var(--text);
+      width: 100%;
     }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+    .tabs button, .actions button, form button {
+      background: #243140;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    .tabs button.active { border-color: var(--accent); color: var(--accent); }
+    form { display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; }
+    input, select { background: #0c1014; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    #out { min-height: 180px; white-space: pre-wrap; }
     @media (max-width: 760px) {
-      .grid { grid-template-columns: 1fr; }
+      .grid, form { grid-template-columns: 1fr; }
       header { display: block; }
     }
   </style>
@@ -61,7 +78,7 @@
 <body>
   <header>
     <div>
-      <div class="muted">branch de release</div>
+      <div class="muted">playground da branch de release</div>
       <h1>LumenMQ 0.3.0</h1>
     </div>
     <div class="muted" id="clock">America/Sao_Paulo</div>
@@ -90,39 +107,255 @@
         <tr><th>Tag Git</th><td><code>v0.3.0</code></td></tr>
         <tr><th>Imagem da branch</th><td><code>ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b</code></td></tr>
         <tr><th>Imagem da versão</th><td><code>ghcr.io/danil0ws/lumenmq:0.3.0</code></td></tr>
-        <tr><th>Imagem da tag Git</th><td><code>ghcr.io/danil0ws/lumenmq:v0.3.0</code> quando a tag existir no registry</td></tr>
+        <tr><th>Imagem da tag Git</th><td><code>ghcr.io/danil0ws/lumenmq:v0.3.0</code></td></tr>
       </table>
     </section>
 
     <section class="card" style="margin-top:12px">
-      <h2>Stack local</h2>
-      <table>
-        <tr><th>Dashboard</th><td><code>http://127.0.0.1:18080</code></td></tr>
-        <tr><th>Admin</th><td><code>http://127.0.0.1:19090/healthz</code></td></tr>
-        <tr><th>Kafka SASL</th><td><code>127.0.0.1:19093</code> usuário <code>lumen</code></td></tr>
-        <tr><th>SQS SigV4</th><td><code>http://127.0.0.1:18443</code> chave <code>AKIDCOMPOSE</code></td></tr>
-      </table>
-    </section>
-
-    <section class="card" style="margin-top:12px">
-      <h2>Exemplo para criar a branch</h2>
-      <pre>git checkout main
-git pull origin main
-git checkout -b cursor/v0.3-release-246b
-
-# Cargo.toml e Cargo.lock: version = "0.3.0"
-git add Cargo.toml Cargo.lock deploy/dashboard docker-compose.yml
-git commit -m "Release 0.3.0 with version tags and dashboard example"
-git push -u origin cursor/v0.3-release-246b
-
-git tag -a v0.3.0 -m "LumenMQ 0.3.0"
-git push origin v0.3.0
-
-docker compose up -d
-# dashboard: http://127.0.0.1:18080</pre>
+      <h2>Playground</h2>
+      <p class="muted">Cada botão chama o broker de verdade: admin HTTP, protocolo nativo, Kafka SASL PLAIN, SQS e SNS com SigV4.</p>
+      <div class="tabs" id="tabs"></div>
+      <div class="actions" id="actions"></div>
+      <form id="form"></form>
+      <p class="muted">Resultado</p>
+      <pre id="out">escolha uma função</pre>
     </section>
   </main>
   <script>
+    const catalog = {
+      admin: [
+        ["healthz", "Healthz"],
+        ["readyz", "Readyz"],
+        ["metrics", "Metrics"],
+        ["vars", "Debug vars"],
+        ["threads", "Debug threads"]
+      ],
+      native: [
+        ["ping", "Ping"],
+        ["topics", "Listar tópicos"],
+        ["create", "Criar tópico"],
+        ["produce", "Produce"],
+        ["fetch", "Fetch"],
+        ["commit", "Commit offset"],
+        ["offset", "Ler offset"],
+        ["fetch_sendfile", "Fetch sendfile"]
+      ],
+      kafka: [
+        ["sasl", "SASL PLAIN"],
+        ["api_versions", "ApiVersions"],
+        ["metadata", "Metadata"],
+        ["create_topic", "CreateTopics"],
+        ["delete_topic", "DeleteTopics"],
+        ["produce", "Produce"],
+        ["fetch", "Fetch"],
+        ["list_offsets", "ListOffsets"],
+        ["commit", "OffsetCommit"],
+        ["offset_fetch", "OffsetFetch"]
+      ],
+      sqs: [
+        ["CreateQueue", "CreateQueue"],
+        ["GetQueueUrl", "GetQueueUrl"],
+        ["ListQueues", "ListQueues"],
+        ["SendMessage", "SendMessage"],
+        ["SendMessageBatch", "SendMessageBatch"],
+        ["ReceiveMessage", "ReceiveMessage"],
+        ["DeleteMessage", "DeleteMessage"],
+        ["DeleteMessageBatch", "DeleteMessageBatch"],
+        ["ChangeMessageVisibility", "ChangeMessageVisibility"],
+        ["ChangeMessageVisibilityBatch", "ChangeMessageVisibilityBatch"],
+        ["GetQueueAttributes", "GetQueueAttributes"],
+        ["SetQueueAttributes", "SetQueueAttributes"],
+        ["PurgeQueue", "PurgeQueue"],
+        ["DeleteQueue", "DeleteQueue"]
+      ],
+      sns: [
+        ["CreateTopic", "CreateTopic"],
+        ["ListTopics", "ListTopics"],
+        ["Publish", "Publish"],
+        ["Subscribe", "Subscribe"],
+        ["ListSubscriptions", "ListSubscriptions"],
+        ["ListSubscriptionsByTopic", "ListSubscriptionsByTopic"],
+        ["ConfirmSubscription", "ConfirmSubscription"],
+        ["Unsubscribe", "Unsubscribe"],
+        ["DeleteTopic", "DeleteTopic"]
+      ]
+    };
+    const fields = {
+      topic: "playground",
+      partitions: "1",
+      partition: "0",
+      offset: "0",
+      key: "k1",
+      value: "ola-lumenmq",
+      group: "playground",
+      max: "20",
+      time: "-1",
+      QueueName: "playground",
+      MessageBody: "ola-sqs",
+      MaxNumberOfMessages: "1",
+      WaitTimeSeconds: "1",
+      VisibilityTimeout: "5",
+      ReceiptHandle: "",
+      Name: "playground-sns",
+      TopicArn: "",
+      Message: "ola-sns",
+      Subject: "playground",
+      Protocol: "sqs",
+      Endpoint: "playground",
+      SubscriptionArn: "",
+      Token: ""
+    };
+    const needs = {
+      admin: {},
+      native: {
+        create: ["topic", "partitions"],
+        produce: ["topic", "partition", "key", "value"],
+        fetch: ["topic", "partition", "offset", "max"],
+        commit: ["group", "topic", "partition", "offset"],
+        offset: ["group", "topic", "partition"],
+        fetch_sendfile: ["topic", "partition", "offset"]
+      },
+      kafka: {
+        metadata: ["topic"],
+        create_topic: ["topic", "partitions"],
+        delete_topic: ["topic"],
+        produce: ["topic", "partition", "key", "value"],
+        fetch: ["topic", "partition", "offset"],
+        list_offsets: ["topic", "partition", "time"],
+        commit: ["group", "topic", "partition", "offset"],
+        offset_fetch: ["group", "topic", "partition"]
+      },
+      sqs: {
+        CreateQueue: ["QueueName"],
+        GetQueueUrl: ["QueueName"],
+        SendMessage: ["QueueName", "MessageBody"],
+        SendMessageBatch: ["QueueName", "MessageBody"],
+        ReceiveMessage: ["QueueName", "MaxNumberOfMessages", "WaitTimeSeconds"],
+        DeleteMessage: ["QueueName", "ReceiptHandle"],
+        DeleteMessageBatch: ["QueueName", "ReceiptHandle"],
+        ChangeMessageVisibility: ["QueueName", "ReceiptHandle", "VisibilityTimeout"],
+        ChangeMessageVisibilityBatch: ["QueueName", "ReceiptHandle", "VisibilityTimeout"],
+        GetQueueAttributes: ["QueueName"],
+        SetQueueAttributes: ["QueueName", "VisibilityTimeout"],
+        PurgeQueue: ["QueueName"],
+        DeleteQueue: ["QueueName"]
+      },
+      sns: {
+        CreateTopic: ["Name"],
+        Publish: ["TopicArn", "Message", "Subject"],
+        Subscribe: ["TopicArn", "Protocol", "Endpoint"],
+        ListSubscriptionsByTopic: ["TopicArn"],
+        ConfirmSubscription: ["TopicArn", "Token"],
+        Unsubscribe: ["SubscriptionArn"],
+        DeleteTopic: ["TopicArn"]
+      }
+    };
+    let area = "admin";
+    let action = "healthz";
+    const tabs = document.getElementById("tabs");
+    const actions = document.getElementById("actions");
+    const form = document.getElementById("form");
+    const out = document.getElementById("out");
+
+    function renderTabs() {
+      tabs.innerHTML = "";
+      Object.keys(catalog).forEach((name) => {
+        const btn = document.createElement("button");
+        btn.textContent = name.toUpperCase();
+        btn.className = name === area ? "active" : "";
+        btn.onclick = () => { area = name; action = catalog[name][0][0]; render(); };
+        tabs.appendChild(btn);
+      });
+    }
+    function renderActions() {
+      actions.innerHTML = "";
+      catalog[area].forEach(([id, label]) => {
+        const btn = document.createElement("button");
+        btn.textContent = label;
+        btn.className = id === action ? "active" : "";
+        btn.onclick = () => { action = id; render(); };
+        actions.appendChild(btn);
+      });
+    }
+    function currentFields() {
+      return (needs[area] && needs[area][action]) || [];
+    }
+    function renderForm() {
+      form.innerHTML = "";
+      currentFields().forEach((name) => {
+        const label = document.createElement("label");
+        label.textContent = name;
+        const input = document.createElement("input");
+        input.name = name;
+        input.value = fields[name] || "";
+        input.oninput = () => { fields[name] = input.value; };
+        form.appendChild(label);
+        form.appendChild(input);
+      });
+      const spacer = document.createElement("div");
+      const run = document.createElement("button");
+      run.type = "button";
+      run.textContent = "Executar " + action;
+      run.onclick = execute;
+      form.appendChild(spacer);
+      form.appendChild(run);
+    }
+    function paramsForCall() {
+      const params = {};
+      currentFields().forEach((name) => { params[name] = fields[name] || ""; });
+      if (area === "sqs" && action === "SendMessageBatch") {
+        params["SendMessageBatchRequestEntry.1.Id"] = "m1";
+        params["SendMessageBatchRequestEntry.1.MessageBody"] = fields.MessageBody;
+      }
+      if (area === "sqs" && action === "DeleteMessageBatch") {
+        params["DeleteMessageBatchRequestEntry.1.Id"] = "m1";
+        params["DeleteMessageBatchRequestEntry.1.ReceiptHandle"] = fields.ReceiptHandle;
+      }
+      if (area === "sqs" && action === "ChangeMessageVisibilityBatch") {
+        params["ChangeMessageVisibilityBatchRequestEntry.1.Id"] = "m1";
+        params["ChangeMessageVisibilityBatchRequestEntry.1.ReceiptHandle"] = fields.ReceiptHandle;
+        params["ChangeMessageVisibilityBatchRequestEntry.1.VisibilityTimeout"] = fields.VisibilityTimeout;
+      }
+      if (area === "sqs" && action === "SetQueueAttributes") {
+        params["Attribute.1.Name"] = "VisibilityTimeout";
+        params["Attribute.1.Value"] = fields.VisibilityTimeout;
+      }
+      if (area === "sqs" && ["SendMessage", "ReceiveMessage", "DeleteMessage", "GetQueueAttributes", "SetQueueAttributes", "PurgeQueue", "DeleteQueue", "SendMessageBatch", "DeleteMessageBatch", "ChangeMessageVisibility", "ChangeMessageVisibilityBatch"].includes(action)) {
+        params.QueueUrl = "http://127.0.0.1:8443/" + fields.QueueName;
+      }
+      return params;
+    }
+    function remember(result) {
+      const text = JSON.stringify(result);
+      const receipt = text.match(/<ReceiptHandle>([^<]+)<\/ReceiptHandle>/);
+      if (receipt) fields.ReceiptHandle = receipt[1];
+      const topicArn = text.match(/<TopicArn>([^<]+)<\/TopicArn>/);
+      if (topicArn) fields.TopicArn = topicArn[1];
+      const subArn = text.match(/<SubscriptionArn>([^<]+)<\/SubscriptionArn>/);
+      if (subArn && subArn[1] !== "pending confirmation") fields.SubscriptionArn = subArn[1];
+      const token = text.match(/"Token"\s*:\s*"([^"]+)"/) || text.match(/Token=([^"&\s]+)/);
+      if (token) fields.Token = token[1];
+    }
+    async function execute() {
+      out.textContent = "executando...";
+      try {
+        const res = await fetch("/api/play", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ area, action, params: paramsForCall() })
+        });
+        const data = await res.json();
+        remember(data);
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        out.textContent = String(err);
+      }
+    }
+    function render() {
+      renderTabs();
+      renderActions();
+      renderForm();
+    }
     const health = document.getElementById("health");
     const ready = document.getElementById("ready");
     async function probe(path, el) {
@@ -142,6 +375,7 @@ docker compose up -d
       document.getElementById("clock").textContent =
         new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" }) + " BRT";
     }
+    render();
     tick();
     setInterval(tick, 3000);
   </script>
