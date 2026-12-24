@@ -24,13 +24,14 @@ fn main() {
     }
     let cfg = lumenmq::config::load(&config_path);
     match lumenmq::serve(cfg) {
-        Ok(_) => {
+        Ok(broker) => {
             eprintln!(
                 "{{\"level\":\"info\",\"component\":\"broker\",\"msg\":\"lumenmq running\"}}"
             );
-            loop {
-                std::thread::park();
-            }
+            lumenmq::wait_for_shutdown(&broker);
+            eprintln!(
+                "{{\"level\":\"info\",\"component\":\"broker\",\"msg\":\"lumenmq stopped\"}}"
+            );
         }
         Err(e) => {
             eprintln!("fatal: {e}");

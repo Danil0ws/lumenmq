@@ -1,0 +1,54 @@
+# Staging / homologação: bind beyond localhost and require authentication.
+# Replace every CHANGE_ME secret and set advertised_host to a name clients can reach.
+# Local development and cargo/tests-real keep using config.toml (localhost, auth off).
+
+data_dir = "/var/lib/lumenmq"
+workers = 4
+segment_bytes = 67108864
+flush_interval_ms = 100
+retention_ms = 604800000
+max_pending_bytes = 67108864
+fsync_on_produce = false
+region = "us-east-1"
+advertised_host = "lumenmq.staging.example"
+log_level = "info"
+admin_token = "CHANGE_ME_ADMIN_TOKEN"
+
+[[listeners]]
+name = "native"
+bind = "127.0.0.1:9092"
+protocol = "lumen"
+tls = "off"
+auth = "none"
+# Native protocol has no SASL/SigV4; keep it on loopback.
+
+[[listeners]]
+name = "kafka"
+bind = "0.0.0.0:9093"
+protocol = "kafka"
+tls = "off"
+auth = "sasl"
+advertise = "lumenmq.staging.example:9093"
+
+[[listeners]]
+name = "aws"
+bind = "0.0.0.0:8443"
+protocol = "aws-http"
+tls = "off"
+auth = "sigv4"
+advertise = "lumenmq.staging.example:8443"
+# Prefer tls = "tls", cert = "/etc/lumenmq/server.cert", key = "/etc/lumenmq/server.key"
+
+[[listeners]]
+name = "admin"
+bind = "0.0.0.0:9090"
+protocol = "http"
+tls = "off"
+auth = "none"
+# /healthz and /readyz stay reachable for probes; /debug/vars requires admin_token.
+
+[access_keys]
+AKIDSTAGING = "CHANGE_ME_SECRET"
+
+[sasl_users]
+lumen = "CHANGE_ME_SASL"

@@ -1777,11 +1777,38 @@ pub fn handle_request(
     w.b
 }
 
+fn sasl_auth_response(version: i16, code: i16, out: &[u8]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.i16(code);
+    if version >= 2 {
+        w.compact_nullable_string(if code == 0 {
+            None
+        } else {
+            Some("authentication failed")
+        });
+        w.compact_bytes(out);
+        w.i64(0);
+        w.tagged();
+    } else {
+        w.nullable_string(if code == 0 {
+            None
+        } else {
+            Some("authentication failed")
+        });
+        w.nullable_bytes(Some(out));
+        if version >= 1 {
+            w.i64(0);
+        }
+    }
+    w.b
+}
+
 pub fn handle_conn<S: Read + Write>(
     broker: &Arc<Broker>,
     stream: &mut S,
     host: &str,
     port: i32,
+    require_sasl: bool,
 ) -> io::Result<()> {
     let mut sasl = crate::scram::SaslState::default();
     loop {
@@ -1809,6 +1836,7 @@ pub fn handle_conn<S: Read + Write>(
             r.skip_tagged();
         }
         let body = &buf[r.i.min(buf.len())..];
+        let authed = !sasl.authenticated.is_empty();
         let resp_body = if api == 17 {
             let mut rr = Reader::new(body);
             sasl.mechanism = rr.string().unwrap_or_default();
@@ -1820,31 +1848,25 @@ pub fn handle_conn<S: Read + Write>(
             } else {
                 rr.nullable_bytes().unwrap_or_default()
             };
-            let (code, out) =
-                crate::scram::authenticate(&mut sasl, &payload, &broker.cfg.sasl_users);
-            let mut w = Writer::default();
-            w.i16(code);
-            if version >= 2 {
-                w.compact_nullable_string(if code == 0 {
-                    None
-                } else {
-                    Some("authentication failed")
-                });
-                w.compact_bytes(&out);
-                w.i64(0);
-                w.tagged();
-            } else {
-                w.nullable_string(if code == 0 {
-                    None
-                } else {
-                    Some("authentication failed")
-                });
-                w.nullable_bytes(Some(&out));
-                if version >= 1 {
-                    w.i64(0);
+            let users = broker.live_cfg().sasl_users;
+            let (code, out) = crate::scram::authenticate(&mut sasl, &payload, &users);
+            if code != 0 {
+                let resp_body = sasl_auth_response(version, code, &out);
+                let mut framed = Writer::default();
+                framed.i32(correlation);
+                if is_flexible(api, version) {
+                    framed.tagged();
                 }
+                framed.raw(&resp_body);
+                stream.write_all(&(framed.b.len() as i32).to_be_bytes())?;
+                stream.write_all(&framed.b)?;
+                stream.flush()?;
+                return Ok(());
             }
-            w.b
+            sasl_auth_response(version, code, &out)
+        } else if require_sasl && !authed && api != 18 {
+            // After handshake, SASL listeners must authenticate before any other API.
+            error_response(api, version, 58)
         } else {
             handle_request(broker, api, version, body, host, port)
         };
@@ -1858,5 +1880,8 @@ pub fn handle_conn<S: Read + Write>(
         stream.write_all(&(out.b.len() as i32).to_be_bytes())?;
         stream.write_all(&out.b)?;
         stream.flush()?;
+        if require_sasl && sasl.authenticated.is_empty() && api != 17 && api != 18 && api != 36 {
+            return Ok(());
+        }
     }
 }

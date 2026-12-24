@@ -16,10 +16,52 @@ cargo build --release --no-default-features   # minimal (sem TLS)
 ./target/release/lumenmq --config config.toml
 ```
 
+`config.toml` é o perfil local: bind em `127.0.0.1` e `auth = none`, para
+desenvolvimento e testes. Homologação/staging usa `config.staging.toml`:
+listeners Kafka/SQS/admin em `0.0.0.0`, `advertised_host` preenchido,
+Kafka `auth = sasl` com `[sasl_users]`, SQS `auth = sigv4` com
+`[access_keys]`. Troque os `CHANGE_ME_*` antes de subir. SASL com lista de
+usuários vazia recusa o start.
+
 Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 `kafka`, `aws-http` (SQS+SNS), `http` (admin: `/healthz`, `/readyz`,
 `/metrics`, `/debug/vars`). Cada um com `tls = off|tls|mtls` e
-`auth = none|mtls|sigv4|sasl`.
+`auth = none|mtls|sigv4|sasl`. `advertise` no listener (ou `advertised_host`
+global) define o host anunciado no Metadata Kafka e no `QueueUrl` SQS quando
+o bind é `0.0.0.0`/`::`. Com TLS no listener AWS, o `QueueUrl` sai em
+`https://`.
+
+### Docker
+
+```bash
+docker build -t lumenmq .
+docker run --rm -p 9090:9090 -p 9093:9093 -p 8443:8443 \
+  -v lumenmq-data:/var/lib/lumenmq \
+  lumenmq
+```
+
+A imagem copia `config.staging.toml` para `/etc/lumenmq/config.toml`. Monte
+um config próprio e os certificados se for usar TLS. `SIGTERM` faz flush do
+estado durável antes de sair.
+
+### systemd
+
+```bash
+sudo useradd --system --home /var/lib/lumenmq --shell /usr/sbin/nologin lumenmq
+sudo install -m 755 target/release/lumenmq /usr/local/bin/lumenmq
+sudo mkdir -p /etc/lumenmq /var/lib/lumenmq
+sudo cp config.staging.toml /etc/lumenmq/config.toml
+sudo chown -R lumenmq:lumenmq /var/lib/lumenmq
+sudo cp packaging/lumenmq.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lumenmq
+sudo systemctl reload lumenmq    # SIGHUP
+```
+
+SIGHUP relê `sasl_users`, `access_keys`, `admin_token`, `advertised_host`,
+`log_level` e, por listener, `auth`/`cert`/`key`/`advertise`. Bind, protocolo,
+modo TLS, `data_dir` e inclusão/remoção de listener exigem restart; o valor
+antigo permanece e o log avisa.
 
 ## O que funciona (testado)
 
@@ -58,7 +100,8 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 - **TLS/mTLS** via rustls (TLS 1.2/1.3, ALPN, rejeição mTLS antes do parse),
   **SNI multi-cert** (`certs_dir/<hostname>/{server.cert,server.key,ocsp.der}`),
   **CRL** de cliente (`crl = "crl.pem"`, revogado é rejeitado no handshake),
-  **OCSP stapling** via arquivo DER (`ocsp = "ocsp.der"`), SIGHUP reload,
+  **OCSP stapling** via arquivo DER (`ocsp = "ocsp.der"`), SIGHUP recarrega
+  auth/certs/log (bind e data_dir pedem restart),
   HTTPS de saída com webpki-roots.
 - **Raft subset** (`raft_id` + `raft_peers`): eleição por termo/voto,
   heartbeat e replicação de produce do líder pros seguidores pelo protocolo
@@ -67,8 +110,10 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 - **sendfile**: comando nativo `FETCH_SENDFILE` entrega o range bruto do log
   via `sendfile(2)` zero-copy (fallback pread fora de socket plain).
 - **Observabilidade**: `/metrics` Prometheus (contadores atômicos, histogramas
-  p50/p99, lag por grupo, disco), `/healthz`, `/readyz`, logs JSON lines com
-  `trace_id` (W3C `traceparent` aceito), headers de segurança HTTP.
+  p50/p99, lag por grupo, disco), `/healthz` (liveness; 503 no shutdown),
+  `/readyz` (503 se storage/listeners não estão prontos ou o processo está
+  encerrando), logs JSON lines com `trace_id` (W3C `traceparent` aceito),
+  headers de segurança HTTP.
 
 ## Números medidos (esta máquina, release)
 
@@ -90,7 +135,7 @@ Reproduzir: `cargo run --release --example bench`.
 | Kafka ACLs | Create/Describe/Delete persistidas; **enforcement** de ACL nas operações não implementado |
 | cooperative-sticky | Assignor do cliente funciona (sticky testado); broker ecoa protocolo, sem rebalance cooperativo server-side |
 | Kafka compressão | gzip/snappy/lz4 OK (codecs std próprios); **zstd não** — FSE/Huffman exigiria crate fora da lista permitida, erro claro |
-| Kafka SASL | PLAIN + SCRAM-SHA-256 (full); minimal só PLAIN |
+| Kafka SASL | PLAIN + SCRAM-SHA-256 (full); minimal só PLAIN. Com `auth = sasl` a autenticação é obrigatória depois do handshake; `[sasl_users]` vazio não abre o broker |
 | Kafka versões flexíveis | ApiVersions v4, Metadata v9, Produce v9, Fetch v12, SaslAuthenticate v2; demais APIs capadas na última não-flexível |
 | Cliente Kafka real | **kafka-python 3.0.13 testado** (admin/produce/consume/commit/compressão/SCRAM/txn/ACL/sticky); librdkafka/Java não testados |
 | SQS/SNS boto3 real | **boto3 1.45.8 testado** (SQS JSON+batch, SNS fanout SQS/email, SigV4 ok/403) |
@@ -105,13 +150,14 @@ Reproduzir: `cargo run --release --example bench`.
 ## Testes
 
 ```bash
-cargo test                        # unit + integração (incl. codecs)
+cargo test                        # unit + integração (incl. codecs, SASL, MD5, health)
 cargo test --no-default-features  # minimal
 cargo clippy --all-targets -- -D warnings
 pip install kafka-python boto3 python-snappy lz4
 python tests-real/test_real_clients.py  # kafka-python + boto3 reais
 python tests-real/test_extras.py        # compressão/SCRAM/txn/ACL/SMTP/OTLP/Raft/sendfile/restart
 python tests-real/test_tls.py           # SNI/mTLS/CRL/OCSP
+python tests-real/test_homologacao.py   # staging/SASL/MD5/SIGHUP/SIGTERM
 python tests-real/bench_1k.py           # 1k conexões, RSS, p50/p99
 ```
 

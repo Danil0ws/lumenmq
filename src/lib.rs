@@ -26,26 +26,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub static RELOAD: AtomicBool = AtomicBool::new(false);
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
 #[cfg(unix)]
 extern "C" fn on_sighup(_sig: i32) {
     RELOAD.store(true, Ordering::SeqCst);
 }
 #[cfg(unix)]
 extern "C" fn on_sigterm(_sig: i32) {
-    // SAFETY: _exit is async-signal-safe.
-    unsafe { libc_exit(0) }
+    SHUTDOWN.store(true, Ordering::SeqCst);
 }
-#[cfg(unix)]
-unsafe fn libc_exit(code: i32) -> ! {
-    extern "C" {
-        fn _exit(code: i32) -> !;
-    }
-    // SAFETY: terminating process on SIGTERM.
-    unsafe { _exit(code) }
-}
-pub fn install_sighup() {
+pub fn install_signals() {
     #[cfg(unix)]
-    // SAFETY: handlers only set an AtomicBool / call _exit (async-signal-safe).
+    // SAFETY: handlers only set AtomicBool flags (async-signal-safe).
     unsafe {
         libc_signal(1, on_sighup as *const () as usize);
         libc_signal(15, on_sigterm as *const () as usize);
@@ -57,10 +50,21 @@ unsafe fn libc_signal(sig: i32, handler: usize) {
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
-    // SAFETY: registering a plain fn pointer as SIGHUP handler.
+    // SAFETY: registering a plain fn pointer as a signal handler.
     unsafe {
         signal(sig, handler);
     }
+}
+
+fn advertised_endpoint(broker: &Broker, listener: &Listener) -> (String, i32) {
+    let live = broker.live_cfg();
+    let current = live
+        .listeners
+        .iter()
+        .find(|l| l.name == listener.name)
+        .cloned()
+        .unwrap_or_else(|| listener.clone());
+    util::advertised_host(&current.bind, &current.advertise, &live.advertised_host)
 }
 
 fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::net::TcpStream) {
@@ -73,23 +77,7 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
-    let host = listener
-        .bind
-        .split(':')
-        .next()
-        .unwrap_or("127.0.0.1")
-        .to_string();
-    let port: i32 = listener
-        .bind
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(9092);
-    let advertise_host = if host == "0.0.0.0" {
-        "127.0.0.1".to_string()
-    } else {
-        host
-    };
+    let (advertise_host, port) = advertised_endpoint(&broker, &listener);
     // TLS wrap
     let mut conn: tls::Conn = if listener.tls == "tls" || listener.tls == "mtls" {
         #[cfg(feature = "full")]
@@ -150,14 +138,16 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
     let https = listener.tls != "off";
     match listener.protocol.as_str() {
         "kafka" => {
-            let _ = kafka::handle_conn(&broker, &mut conn, &advertise_host, port);
+            let require_sasl = listener.auth == "sasl";
+            let _ = kafka::handle_conn(&broker, &mut conn, &advertise_host, port, require_sasl);
         }
         "aws-http" | "http" => {
             if let Ok(Some(req)) = http_aws::read_http(&mut conn) {
                 let (status, ct, body) = if listener.protocol == "http" {
                     http_aws::handle_admin(&broker, &req)
                 } else {
-                    http_aws::handle_aws(&broker, &req, &listener.auth, &listener.bind)
+                    let hostport = format!("{advertise_host}:{port}");
+                    http_aws::handle_aws(&broker, &req, &listener.auth, &hostport, https)
                 };
                 let _ = http_aws::write_http(&mut conn, status, ct, &body, https);
             }
@@ -174,10 +164,39 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
         .fetch_sub(1, Ordering::Relaxed);
 }
 
+fn validate_cfg(cfg: &Config) -> std::io::Result<()> {
+    for listener in &cfg.listeners {
+        if listener.auth == "sasl" && cfg.sasl_users.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "listener {} has auth=sasl but [sasl_users] is empty",
+                    listener.name
+                ),
+            ));
+        }
+        if listener.auth == "sigv4" && cfg.access_keys.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "listener {} has auth=sigv4 but [access_keys] is empty",
+                    listener.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
     obs::init_log();
-    install_sighup();
+    if !cfg.log_level.is_empty() {
+        obs::set_log_level(&cfg.log_level);
+    }
+    install_signals();
+    validate_cfg(&cfg)?;
     let broker = Broker::open(cfg.clone())?;
+    let mut bound = Vec::new();
     for listener in cfg.listeners.clone() {
         let tcp = TcpListener::bind(&listener.bind)?;
         log(
@@ -189,12 +208,18 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
             ),
             "",
         );
+        bound.push((listener, tcp));
+    }
+    broker.mark_ready();
+    for (listener, tcp) in bound {
         let b = broker.clone();
+        let name = listener.name.clone();
         std::thread::spawn(move || {
             for stream in tcp.incoming() {
                 match stream {
                     Ok(s) => {
-                        let (bb, ll) = (b.clone(), listener.clone());
+                        let current = b.listener_named(&name).unwrap_or_else(|| listener.clone());
+                        let (bb, ll) = (b.clone(), current);
                         std::thread::spawn(move || handle_listener_conn(bb, ll, s));
                     }
                     Err(e) => log("warn", "net", &format!("accept error: {e}"), ""),
@@ -202,7 +227,7 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
             }
         });
     }
-    // Flush thread (group commit) + GC thread.
+    // Flush thread (group commit) + SIGHUP reload + SIGTERM drain.
     {
         let b = broker.clone();
         let interval = cfg.flush_interval_ms.max(10);
@@ -210,12 +235,23 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
             std::thread::sleep(std::time::Duration::from_millis(interval));
             b.flush_all();
             if RELOAD.swap(false, Ordering::SeqCst) {
-                log(
-                    "info",
-                    "tls",
-                    "SIGHUP: certs/config reload on next connection (Arc swap per accept)",
-                    "",
-                );
+                match b.reload_from_disk() {
+                    Ok(notes) => {
+                        log(
+                            "info",
+                            "config",
+                            "SIGHUP: reloaded sasl_users, access_keys, admin_token, advertised_host, log_level, listener auth/certs/advertise",
+                            "",
+                        );
+                        for n in notes {
+                            log("warn", "config", &n, "");
+                        }
+                    }
+                    Err(e) => log("warn", "config", &format!("SIGHUP reload failed: {e}"), ""),
+                }
+            }
+            if SHUTDOWN.load(Ordering::SeqCst) {
+                b.begin_shutdown();
             }
         });
     }
@@ -264,4 +300,13 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
         std::thread::spawn(move || crate::raft::run(b));
     }
     Ok(broker)
+}
+
+pub fn wait_for_shutdown(broker: &Broker) {
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !broker.shutting_down.load(Ordering::SeqCst) {
+        broker.begin_shutdown();
+    }
 }

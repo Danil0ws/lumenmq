@@ -1,0 +1,8 @@
+/target
+/data
+.git
+**/*.pem
+**/*.key
+**/*.cert
+**/__pycache__
+tests-real

@@ -51,3 +51,4 @@ auth = "none"
 #                      ocsp = "ocsp.der"
 # [sasl_users]
 # alice = "change-me"
+# Homologação/staging: use config.staging.toml (bind 0.0.0.0, SASL/SigV4, advertised_host).

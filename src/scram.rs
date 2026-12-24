@@ -100,7 +100,8 @@ pub fn authenticate(
         if parts.len() == 3 {
             let user = String::from_utf8_lossy(parts[1]).into_owned();
             let pass = String::from_utf8_lossy(parts[2]).into_owned();
-            if users.is_empty() || users.get(&user) == Some(&pass) {
+            // Empty [sasl_users] is closed access, never anonymous PLAIN.
+            if !users.is_empty() && users.get(&user) == Some(&pass) {
                 state.authenticated = user;
                 return (0, vec![]);
             }
@@ -168,5 +169,33 @@ pub fn authenticate(
         state.authenticated = state.user.clone();
         state.step = 2;
         (0, format!("v={}", b64_encode(&server_sig)).into_bytes())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plain_empty_users_rejected() {
+        let mut state = SaslState {
+            mechanism: "PLAIN".into(),
+            ..Default::default()
+        };
+        let (code, _) = authenticate(&mut state, b"\0alice\0pw", &HashMap::new());
+        assert_eq!(code, 58);
+        assert!(state.authenticated.is_empty());
+    }
+    #[test]
+    fn plain_known_user_accepted() {
+        let mut users = HashMap::new();
+        users.insert("alice".into(), "pw".into());
+        let mut state = SaslState {
+            mechanism: "PLAIN".into(),
+            ..Default::default()
+        };
+        let (code, _) = authenticate(&mut state, b"\0alice\0pw", &users);
+        assert_eq!(code, 0);
+        assert_eq!(state.authenticated, "alice");
+        let (code, _) = authenticate(&mut state, b"\0alice\0wrong", &users);
+        assert_eq!(code, 58);
     }
 }

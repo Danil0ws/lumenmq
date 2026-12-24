@@ -12,6 +12,7 @@ pub struct Listener {
     pub certs_dir: String,
     pub crl: String,
     pub ocsp: String,
+    pub advertise: String,
 }
 impl Default for Listener {
     fn default() -> Self {
@@ -27,6 +28,7 @@ impl Default for Listener {
             certs_dir: String::new(),
             crl: String::new(),
             ocsp: String::new(),
+            advertise: String::new(),
         }
     }
 }
@@ -52,6 +54,9 @@ pub struct Config {
     pub otlp_endpoint: String,
     pub raft_id: u64,
     pub raft_peers: String,
+    pub advertised_host: String,
+    pub log_level: String,
+    pub config_path: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -101,6 +106,9 @@ impl Default for Config {
             otlp_endpoint: String::new(),
             raft_id: 0,
             raft_peers: String::new(),
+            advertised_host: String::new(),
+            log_level: String::new(),
+            config_path: String::new(),
         }
     }
 }
@@ -154,6 +162,7 @@ pub fn parse(text: &str) -> Config {
                 "certs_dir" => l.certs_dir = val,
                 "crl" => l.crl = val,
                 "ocsp" => l.ocsp = val,
+                "advertise" => l.advertise = val,
                 _ => {}
             }
             continue;
@@ -177,6 +186,8 @@ pub fn parse(text: &str) -> Config {
             "otlp_endpoint" => cfg.otlp_endpoint = val,
             "raft_id" => cfg.raft_id = val.parse().unwrap_or(0),
             "raft_peers" => cfg.raft_peers = val,
+            "advertised_host" | "advertised" => cfg.advertised_host = val,
+            "log_level" => cfg.log_level = val,
             _ => {}
         }
     }
@@ -189,9 +200,58 @@ pub fn parse(text: &str) -> Config {
     cfg
 }
 pub fn load(path: &str) -> Config {
-    std::fs::read_to_string(path)
+    let mut cfg = std::fs::read_to_string(path)
         .map(|t| parse(&t))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.config_path = path.to_string();
+    cfg
+}
+/// Settings that SIGHUP may replace without rebinding sockets or reopening storage.
+pub fn apply_reload(current: &mut Config, incoming: &Config) -> Vec<String> {
+    let mut notes = Vec::new();
+    current.sasl_users = incoming.sasl_users.clone();
+    current.access_keys = incoming.access_keys.clone();
+    current.admin_token = incoming.admin_token.clone();
+    current.advertised_host = incoming.advertised_host.clone();
+    if !incoming.log_level.is_empty() {
+        current.log_level = incoming.log_level.clone();
+    }
+    if incoming.listeners.len() != current.listeners.len() {
+        notes.push("listener count changed; restart required to add/remove listeners".into());
+    }
+    for new_l in &incoming.listeners {
+        if let Some(cur) = current.listeners.iter_mut().find(|l| l.name == new_l.name) {
+            if cur.bind != new_l.bind || cur.protocol != new_l.protocol {
+                notes.push(format!(
+                    "listener {} bind/protocol unchanged until restart ({} {} -> {} {})",
+                    cur.name, cur.bind, cur.protocol, new_l.bind, new_l.protocol
+                ));
+            }
+            if cur.tls != new_l.tls {
+                notes.push(format!(
+                    "listener {} tls mode unchanged until restart ({} -> {})",
+                    cur.name, cur.tls, new_l.tls
+                ));
+            }
+            cur.auth = new_l.auth.clone();
+            cur.cert = new_l.cert.clone();
+            cur.key = new_l.key.clone();
+            cur.client_ca = new_l.client_ca.clone();
+            cur.certs_dir = new_l.certs_dir.clone();
+            cur.crl = new_l.crl.clone();
+            cur.ocsp = new_l.ocsp.clone();
+            cur.advertise = new_l.advertise.clone();
+        } else {
+            notes.push(format!(
+                "listener {} is new; restart required to bind it",
+                new_l.name
+            ));
+        }
+    }
+    if incoming.data_dir != current.data_dir {
+        notes.push("data_dir unchanged until restart".into());
+    }
+    notes
 }
 #[cfg(test)]
 mod tests {
@@ -202,5 +262,51 @@ mod tests {
         assert_eq!(c.data_dir, "/tmp/x");
         assert_eq!(c.listeners[0].tls, "mtls");
         assert_eq!(c.access_keys["AKID"], "secret");
+    }
+    #[test]
+    fn parse_advertised_and_reload_keeps_bind() {
+        let mut c = parse(
+            "advertised_host=\"mq.example\"\nlog_level=\"debug\"\n[[listeners]]\nname=\"k\"\nbind=\"0.0.0.0:9093\"\nprotocol=\"kafka\"\nauth=\"sasl\"\nadvertise=\"kafka.example:9093\"\n[sasl_users]\nalice=\"pw\"\n",
+        );
+        assert_eq!(c.advertised_host, "mq.example");
+        assert_eq!(c.listeners[0].advertise, "kafka.example:9093");
+        assert_eq!(c.sasl_users["alice"], "pw");
+        let incoming = parse(
+            "advertised_host=\"other.example\"\n[[listeners]]\nname=\"k\"\nbind=\"0.0.0.0:9999\"\nprotocol=\"kafka\"\nauth=\"none\"\n[sasl_users]\nbob=\"x\"\n",
+        );
+        let notes = apply_reload(&mut c, &incoming);
+        assert_eq!(c.listeners[0].bind, "0.0.0.0:9093");
+        assert_eq!(c.listeners[0].auth, "none");
+        assert_eq!(c.advertised_host, "other.example");
+        assert!(c.sasl_users.contains_key("bob"));
+        assert!(notes.iter().any(|n| n.contains("restart")));
+    }
+    #[test]
+    fn staging_config_binds_beyond_localhost_with_auth() {
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.staging.toml"))
+                .expect("config.staging.toml");
+        let c = parse(&text);
+        assert!(!c.advertised_host.is_empty());
+        assert!(!c.sasl_users.is_empty());
+        assert!(!c.access_keys.is_empty());
+        let kafka = c.listeners.iter().find(|l| l.protocol == "kafka").unwrap();
+        assert!(kafka.bind.starts_with("0.0.0.0:"), "{}", kafka.bind);
+        assert_eq!(kafka.auth, "sasl");
+        let aws = c
+            .listeners
+            .iter()
+            .find(|l| l.protocol == "aws-http")
+            .unwrap();
+        assert!(aws.bind.starts_with("0.0.0.0:"), "{}", aws.bind);
+        assert_eq!(aws.auth, "sigv4");
+        let local = parse(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap(),
+        );
+        assert!(local
+            .listeners
+            .iter()
+            .all(|l| l.bind.starts_with("127.0.0.1:")));
+        assert!(local.listeners.iter().all(|l| l.auth == "none"));
     }
 }
