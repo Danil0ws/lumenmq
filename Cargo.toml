@@ -1,0 +1,24 @@
+[package]
+name = "lumenmq"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Lightweight append-only message broker with native, Kafka-subset, SQS and SNS compatibility"
+
+[features]
+default = ["full"]
+full = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots", "dep:ring"]
+minimal = []
+
+[dependencies]
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "0.26", optional = true }
+ring = { version = "0.17", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
