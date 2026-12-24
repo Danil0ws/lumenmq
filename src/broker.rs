@@ -57,6 +57,45 @@ pub struct ConsumerGroup {
     pub state: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Acl {
+    pub resource_type: i8,
+    pub resource_name: String,
+    pub pattern_type: i8,
+    pub principal: String,
+    pub host: String,
+    pub operation: i8,
+    pub permission: i8,
+}
+#[derive(Clone, Debug)]
+pub struct Txn {
+    pub id: String,
+    pub producer_id: i64,
+    pub epoch: i16,
+    pub state: String,
+    pub partitions: Vec<(String, i32)>,
+}
+#[derive(Clone, Debug)]
+pub struct RaftState {
+    pub term: u64,
+    pub voted_for: i64,
+    pub leader: i64,
+    pub commit_index: u64,
+    pub last_heartbeat_ms: i64,
+    pub log_len: u64,
+}
+impl Default for RaftState {
+    fn default() -> Self {
+        Self {
+            term: 0,
+            voted_for: -1,
+            leader: -1,
+            commit_index: 0,
+            last_heartbeat_ms: 0,
+            log_len: 0,
+        }
+    }
+}
 pub struct Broker {
     pub cfg: Config,
     pub data_dir: PathBuf,
@@ -66,6 +105,14 @@ pub struct Broker {
     pub queues: Mutex<HashMap<String, SqsQueue>>,
     pub subs: Mutex<Vec<SnsSub>>,
     pub metrics: Metrics,
+    pub acls: Mutex<Vec<Acl>>,
+    pub txns: Mutex<HashMap<String, Txn>>,
+    pub txn_by_pid: Mutex<HashMap<i64, String>>,
+    pub aborted_pids: Mutex<HashSet<(i64, i16)>>,
+    pub committed_pids: Mutex<HashSet<(i64, i16)>>,
+    pub producer_seq: Mutex<HashMap<(i64, String, i32), (i32, i64)>>,
+    pub spans: Mutex<Vec<String>>,
+    pub raft: Mutex<RaftState>,
     seq: Mutex<u64>,
 }
 impl Broker {
@@ -82,11 +129,21 @@ impl Broker {
             queues: Mutex::new(HashMap::new()),
             subs: Mutex::new(Vec::new()),
             metrics: Metrics::new(),
+            acls: Mutex::new(Vec::new()),
+            txns: Mutex::new(HashMap::new()),
+            txn_by_pid: Mutex::new(HashMap::new()),
+            aborted_pids: Mutex::new(HashSet::new()),
+            committed_pids: Mutex::new(HashSet::new()),
+            producer_seq: Mutex::new(HashMap::new()),
+            spans: Mutex::new(Vec::new()),
+            raft: Mutex::new(RaftState::default()),
             seq: Mutex::new(0),
         });
         b.load_meta();
         b.load_offsets();
         b.load_sns();
+        b.load_sqs();
+        b.load_acls();
         Ok(b)
     }
     fn meta_path(&self) -> PathBuf {
@@ -205,8 +262,9 @@ impl Broker {
         v
     }
     pub fn ensure_topic(&self, name: &str) -> Arc<Topic> {
-        self.topic(name)
-            .unwrap_or_else(|| self.create_topic(name, 1).expect("create topic"))
+        let clean = name.replace('/', "_");
+        self.topic(&clean)
+            .unwrap_or_else(|| self.create_topic(&clean, 1).expect("create topic"))
     }
 
     pub fn produce(
@@ -226,6 +284,13 @@ impl Broker {
             (now_ms() as usize) % t.partitions.len()
         };
         let bytes = (key.len() + value.len()) as u64;
+        let replicate =
+            !self.cfg.raft_peers.is_empty() && !headers.iter().any(|(k, _)| k == "raft");
+        let (rk, rv) = if replicate {
+            (key.clone(), value.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let started = now_ms();
         let mut log = t.partitions[p].lock().unwrap();
         if log.pending_bytes.load(Ordering::Relaxed) + bytes > self.cfg.max_pending_bytes {
@@ -247,6 +312,11 @@ impl Broker {
                     &self.metrics.produce_lat_buckets,
                     (now_ms() - started).max(0) as u64,
                 );
+                if replicate {
+                    // Best-effort synchronous replication to followers (Raft subset).
+                    crate::raft::replicate_broker(self, topic, p as i32, &rk, &rv);
+                }
+                self.add_span("produce", "");
                 Ok((p as i32, off))
             }
             Err(e) => {
@@ -287,6 +357,18 @@ impl Broker {
             (now_ms() - started).max(0) as u64,
         );
         recs
+    }
+    pub fn raw_range(
+        &self,
+        topic: &str,
+        partition: i32,
+        from: i64,
+        max_bytes: usize,
+    ) -> Option<(std::fs::File, u64, usize)> {
+        let t = self.topic(topic)?;
+        let p = (partition.max(0) as usize) % t.partitions.len();
+        let r = t.partitions[p].lock().unwrap().raw_range(from, max_bytes);
+        r
     }
     pub fn high_watermark(&self, topic: &str, partition: i32) -> i64 {
         self.topic(topic)
@@ -447,5 +529,142 @@ impl Broker {
         if fs::write(&tmp, s).is_ok() {
             let _ = fs::rename(&tmp, self.data_dir.join("sns.tsv"));
         }
+    }
+
+    pub fn save_acls(&self) {
+        let mut s = String::new();
+        for a in self.acls.lock().unwrap().iter() {
+            s += &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                a.resource_type,
+                a.resource_name,
+                a.pattern_type,
+                a.principal,
+                a.host,
+                a.operation,
+                a.permission
+            );
+        }
+        let tmp = self.data_dir.join("acls.tsv.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, self.data_dir.join("acls.tsv"));
+        }
+    }
+    fn load_acls(&self) {
+        if let Ok(text) = fs::read_to_string(self.data_dir.join("acls.tsv")) {
+            for line in text.lines() {
+                let p: Vec<&str> = line.split('\t').collect();
+                if p.len() == 7 {
+                    self.acls.lock().unwrap().push(Acl {
+                        resource_type: p[0].parse().unwrap_or(0),
+                        resource_name: p[1].into(),
+                        pattern_type: p[2].parse().unwrap_or(0),
+                        principal: p[3].into(),
+                        host: p[4].into(),
+                        operation: p[5].parse().unwrap_or(0),
+                        permission: p[6].parse().unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+    pub fn save_sqs(&self) {
+        fn enc(s: &str) -> String {
+            crate::util::hex(s.as_bytes())
+        }
+        let mut out = String::new();
+        for q in self.queues.lock().unwrap().values() {
+            out += &format!(
+                "Q\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                enc(&q.name),
+                q.fifo as u8,
+                q.visibility_secs,
+                q.delay_secs,
+                enc(&q.dlq),
+                q.max_receive
+            );
+            for (k, v) in &q.dedup {
+                out += &format!("D\t{}\t{}\t{}\n", enc(&q.name), enc(k), v);
+            }
+            for m in &q.messages {
+                out += &format!(
+                    "M\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    enc(&q.name),
+                    enc(&m.id),
+                    enc(&m.body),
+                    enc(&m.receipt),
+                    m.visible_at,
+                    m.receive_count,
+                    enc(&m.group)
+                );
+            }
+        }
+        let tmp = self.data_dir.join("sqs.tsv.tmp");
+        if fs::write(&tmp, out).is_ok() {
+            let _ = fs::rename(&tmp, self.data_dir.join("sqs.tsv"));
+        }
+    }
+    fn load_sqs(&self) {
+        fn dec(s: &str) -> String {
+            let b: Vec<u8> = (0..s.len())
+                .step_by(2)
+                .filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect();
+            String::from_utf8_lossy(&b).into_owned()
+        }
+        if let Ok(text) = fs::read_to_string(self.data_dir.join("sqs.tsv")) {
+            let mut queues = self.queues.lock().unwrap();
+            for line in text.lines() {
+                let p: Vec<&str> = line.split('\t').collect();
+                match p.first().copied() {
+                    Some("Q") if p.len() == 7 => {
+                        let name = dec(p[1]);
+                        queues.insert(
+                            name.clone(),
+                            SqsQueue {
+                                name,
+                                fifo: p[2] == "1",
+                                visibility_secs: p[3].parse().unwrap_or(30),
+                                delay_secs: p[4].parse().unwrap_or(0),
+                                dlq: dec(p[5]),
+                                max_receive: p[6].parse().unwrap_or(0),
+                                messages: VecDeque::new(),
+                                dedup: HashMap::new(),
+                                attrs: HashMap::new(),
+                            },
+                        );
+                    }
+                    Some("D") if p.len() == 4 => {
+                        if let Some(q) = queues.get_mut(&dec(p[1])) {
+                            q.dedup.insert(dec(p[2]), p[3].parse().unwrap_or(0));
+                        }
+                    }
+                    Some("M") if p.len() == 8 => {
+                        if let Some(q) = queues.get_mut(&dec(p[1])) {
+                            q.messages.push_back(SqsMessage {
+                                id: dec(p[2]),
+                                body: dec(p[3]),
+                                receipt: dec(p[4]),
+                                visible_at: p[5].parse().unwrap_or(0),
+                                receive_count: p[6].parse().unwrap_or(0),
+                                group: dec(p[7]),
+                                attrs: vec![],
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub fn add_span(&self, name: &str, trace_id: &str) {
+        if self.cfg.otlp_endpoint.is_empty() {
+            return;
+        }
+        let mut spans = self.spans.lock().unwrap();
+        if spans.len() >= 10000 {
+            spans.remove(0);
+        }
+        spans.push(format!("{{\"traceId\":\"{}\",\"spanId\":\"{:016x}\",\"name\":\"{}\",\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\"}}",trace_id,fnv1a(format!("{name}{}",now_ms()).as_bytes()),name,now_ms()*1_000_000,now_ms()*1_000_000));
     }
 }

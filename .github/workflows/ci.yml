@@ -1,5 +1,5 @@
 name: CI
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,3 +13,17 @@ jobs:
       - run: cargo test --no-default-features
       - run: cargo build --release
       - run: cargo build --release --no-default-features
+
+  real-clients:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install kafka-python boto3 python-snappy lz4
+      - run: python tests-real/test_real_clients.py
+      - run: python tests-real/test_extras.py
+      - run: python tests-real/test_tls.py
+      - run: python tests-real/bench_1k.py

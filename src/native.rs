@@ -42,6 +42,13 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(String, Vec<u8>)>> {
     )))
 }
 pub fn handle_conn<S: Read + Write>(broker: &Arc<Broker>, stream: &mut S) -> io::Result<()> {
+    handle_conn_fd(broker, stream, None)
+}
+pub fn handle_conn_fd<S: Read + Write>(
+    broker: &Arc<Broker>,
+    stream: &mut S,
+    raw_fd: Option<i32>,
+) -> io::Result<()> {
     while let Some((header, payload)) = read_frame(stream)? {
         let parts: Vec<&str> = header.split_whitespace().collect();
         match parts.first().copied().unwrap_or("") {
@@ -111,6 +118,77 @@ pub fn handle_conn<S: Read + Write>(broker: &Arc<Broker>, stream: &mut S) -> io:
                     )
                     .unwrap_or(-1);
                 write_frame(stream, &format!("OK {off}"), &[])?;
+            }
+            "FETCH_SENDFILE" => {
+                let topic = parts.get(1).copied().unwrap_or("");
+                let part: i32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let from: i64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                match (
+                    raw_fd,
+                    broker.raw_range(topic, part, from, 16 * 1024 * 1024),
+                ) {
+                    (Some(fd), Some((file, pos, len))) => {
+                        write_frame(stream, &format!("OK sendfile {len}"), &[])?;
+                        stream.flush()?;
+                        let mut sent = 0usize;
+                        let mut off = pos as i64;
+                        while sent < len {
+                            let n = crate::storage::sendfile_to(fd, &file, off, len - sent)?;
+                            if n == 0 {
+                                break;
+                            }
+                            sent += n;
+                            off += n as i64;
+                        }
+                    }
+                    _ => {
+                        let recs = broker.fetch(topic, part, from, 10000, 16 * 1024 * 1024);
+                        write_frame(stream, &format!("OK fallback {}", recs.len()), &[])?;
+                    }
+                }
+            }
+            "RAFT_VOTE" => {
+                let term: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let cand: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
+                let mut raft = broker.raft.lock().unwrap();
+                let grant = term > raft.term
+                    || (term == raft.term && (raft.voted_for == -1 || raft.voted_for == cand));
+                if grant {
+                    raft.term = term;
+                    raft.voted_for = cand;
+                }
+                write_frame(stream, &format!("OK {} {}", grant as u8, raft.term), &[])?;
+            }
+            "RAFT_APPEND" => {
+                let term: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let leader: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
+                {
+                    let mut raft = broker.raft.lock().unwrap();
+                    if term >= raft.term {
+                        raft.term = term;
+                        raft.leader = leader;
+                        raft.last_heartbeat_ms = crate::util::now_ms();
+                    }
+                }
+                if let Some(topic) = parts.get(3) {
+                    if *topic != "-" {
+                        let part: i32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let keylen: usize = parts
+                            .get(5)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                            .min(payload.len());
+                        let _ = broker.produce(
+                            topic,
+                            part,
+                            payload[..keylen].to_vec(),
+                            payload[keylen..].to_vec(),
+                            vec![("raft".into(), b"1".to_vec())],
+                        );
+                        broker.raft.lock().unwrap().log_len += 1;
+                    }
+                }
+                write_frame(stream, "OK append", &[])?;
             }
             "TOPICS" => write_frame(
                 stream,

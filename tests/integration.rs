@@ -218,8 +218,16 @@ fn kafka_apis_produce_fetch_group() {
     let mut r = Reader::new(&resp);
     let _throttle = r.i32();
     assert_eq!(r.i16(), 0);
-    // Unsupported API
-    let resp = handle_request(&broker, 22, 0, &[], "127.0.0.1", 9093);
+    // InitProducerId (transactions subset) returns a producer id
+    let mut w = Writer::default();
+    w.nullable_string(Some("txn-test"));
+    w.i32(10000);
+    let resp = handle_request(&broker, 22, 0, &w.b, "127.0.0.1", 9093);
+    let mut r = Reader::new(&resp);
+    assert_eq!(r.i16(), 0);
+    assert!(r.i64() > 0);
+    // Truly unsupported API still returns UNSUPPORTED_VERSION (35)
+    let resp = handle_request(&broker, 999, 0, &[], "127.0.0.1", 9093);
     assert!(resp.windows(2).any(|x| x == 35i16.to_be_bytes()));
 }
 

@@ -4,7 +4,7 @@ Broker de mensageria/streaming leve em Rust, binário único, **std puro** excet
 criptografia/TLS (`rustls`, `rustls-pemfile`, `webpki-roots`, `ring` — nunca
 criptografia caseira). Licença MIT.
 
-> **Honestidade de escopo (v0.1):** é um subconjunto funcional e testado, não
+> **Honestidade de escopo (v0.2):** é um subconjunto funcional e testado, não
 > um drop-in completo de Kafka/SQS/SNS. A tabela "Limites reais" abaixo diz
 > exatamente o que funciona e o que não. Não use em produção sem ler.
 
@@ -30,13 +30,18 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
   partição (`max_pending_bytes`), offsets de grupo persistidos com sync.
 - **Protocolo nativo**: frames length-prefixed `CREATE/PRODUCE/FETCH/COMMIT/
   OFFSET/TOPICS/PING`.
-- **Kafka (subset wire protocol)**: ApiVersions v0–v3 (v3 flexível), Metadata
-  v0–v8, Produce v0–v7, Fetch v0–v11 (long-poll), ListOffsets, OffsetCommit/
-  Fetch, FindCoordinator, JoinGroup/SyncGroup/Heartbeat/LeaveGroup,
-  CreateTopics/DeleteTopics, DescribeConfigs (leitura), SaslHandshake/
-  Authenticate **PLAIN**. RecordBatch v2 encode/decode + MessageSet v0/v1
-  decode. Versões anunciadas são as últimas não-flexíveis, então clientes
-  reais negociam para baixo.
+- **Kafka (subset wire protocol, testado com kafka-python 3.0.13 real)**:
+  ApiVersions v0–v4, Metadata v0–v9 (flexível), Produce v0–v9 (flexível),
+  Fetch v0–v12 (flexível, long-poll), ListOffsets, OffsetCommit/Fetch,
+  FindCoordinator, JoinGroup/SyncGroup/Heartbeat/LeaveGroup (range/roundrobin/
+  sticky/cooperative via assignor do cliente), CreateTopics/DeleteTopics,
+  DescribeConfigs, DescribeGroups/ListGroups, **transações** (InitProducerId/
+  AddPartitionsToTxn/AddOffsetsToTxn/EndTxn/TxnOffsetCommit, read_committed
+  filtra abortadas, dedup idempotente por pid+sequence), **ACLs**
+  Create/Describe/Delete persistidas, SaslHandshake/Authenticate **PLAIN +
+  SCRAM-SHA-256** (ring). RecordBatch v2 + MessageSet v0/v1 decode.
+  **Compressão gzip/snappy/lz4** descomprimida com codecs próprios std-puro
+  (`src/codec.rs`); zstd rejeitado (ver limites).
 - **SQS**: CreateQueue/DeleteQueue/GetQueueUrl/ListQueues, SendMessage(+Batch),
   ReceiveMessage (long-poll, VisibilityTimeout, redelivery), DeleteMessage
   (+Batch), ChangeMessageVisibility(+Batch), Get/SetQueueAttributes
@@ -44,12 +49,23 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
   5 min), DelaySeconds. Query protocol e JSON protocol.
 - **SNS**: CreateTopic/DeleteTopic/ListTopics, Publish, Subscribe/
   Unsubscribe/ListSubscriptions, ConfirmSubscription; fanout para SQS e
-  HTTP/HTTPS (retry exponencial até 20x), confirmação HTTP de subscription.
+  HTTP/HTTPS (retry exponencial até 20x), confirmação HTTP de subscription,
+  **email via SMTP** (`smtp_host/smtp_port/smtp_from`, plain sem TLS/auth).
+  SQS+SNS testados com **boto3 1.45.8 real** (SigV4). Estado de fila SQS
+  (visibility/receipt/dedup/DLQ) **persistido** em `sqs.tsv` e restaurado no boot.
 - **SigV4**: verificação completa (canonical request, HMAC chain via `ring`,
   janela ±15 min, comparação constant-time) no listener `auth = "sigv4"`.
-- **TLS/mTLS** via rustls (TLS 1.2/1.3, ALPN por protocolo, rejeição mTLS
-  antes do parse), SIGHUP sinaliza reload (config de cert é relida a cada
-  accept), HTTPS de saída com webpki-roots.
+- **TLS/mTLS** via rustls (TLS 1.2/1.3, ALPN, rejeição mTLS antes do parse),
+  **SNI multi-cert** (`certs_dir/<hostname>/{server.cert,server.key,ocsp.der}`),
+  **CRL** de cliente (`crl = "crl.pem"`, revogado é rejeitado no handshake),
+  **OCSP stapling** via arquivo DER (`ocsp = "ocsp.der"`), SIGHUP reload,
+  HTTPS de saída com webpki-roots.
+- **Raft subset** (`raft_id` + `raft_peers`): eleição por termo/voto,
+  heartbeat e replicação de produce do líder pros seguidores pelo protocolo
+  nativo. Não é Raft completo (ver limites).
+- **OTLP/HTTP**: `otlp_endpoint` exporta spans (produce/aws) em batch JSON.
+- **sendfile**: comando nativo `FETCH_SENDFILE` entrega o range bruto do log
+  via `sendfile(2)` zero-copy (fallback pread fora de socket plain).
 - **Observabilidade**: `/metrics` Prometheus (contadores atômicos, histogramas
   p50/p99, lag por grupo, disco), `/healthz`, `/readyz`, logs JSON lines com
   `trace_id` (W3C `traceparent` aceito), headers de segurança HTTP.
@@ -60,6 +76,7 @@ Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 produce: 50000 msgs (256B) em 0.506s = 98.902 msgs/s   (in-process, 1 partição)
 fetch:   50000 msgs em 0.252s        = 198.039 msgs/s  (batch 100)
 binário: 2.4 MB · RSS ocioso: ~3.3 MB
+1k conexões ociosas: RSS 19 MB · fetch p50 0.48 ms · p99 2.71 ms (tests-real/bench_1k.py)
 ```
 
 Reproduzir: `cargo run --release --example bench`.
@@ -68,26 +85,34 @@ Reproduzir: `cargo run --release --example bench`.
 
 | Item | Estado |
 |---|---|
-| Kafka transações/Streams/ksqlDB/ACLs/cooperative-sticky | Fora de escopo → `UNSUPPORTED_VERSION` |
-| Kafka compressão ≠ NONE | Rejeitada com `UNSUPPORTED_COMPRESSION_TYPE` (76) |
-| Kafka SASL SCRAM | Não implementado; só PLAIN (auth real via mTLS do listener) |
-| Kafka versões flexíveis (Metadata v9+, Produce v9+…) | Não anunciadas; cliente negocia p/ não-flexível |
-| Cliente Kafka real (librdkafka/kafka-python) | **Não testado** — testes usam nosso encoder/decoder |
-| SQS/SNS com boto3 real | **Não testado** — testes HTTP próprios |
-| SNS email | Enfileira em tópico interno; sem SMTP |
-| SQS estado de fila (visibility/receipt) | Em memória; mensagens também vão pro log durável, mas estado de entrega não sobrevive a restart |
-| Raft/replicação | Não (single-node) |
-| OTLP export | Não implementado (trace_id em logs sim) |
-| sendfile zero-copy no fetch | Wrapper existe; caminho atual é pread via buffer (fetch já >190k/s) |
-| Orçamentos RAM/CPU da spec | RSS ocioso medido ~3.3 MB; 1k conexões e p99 sob carga não medidos |
-| SNI multi-cert, CRL/OCSP | Não |
+| Kafka transações | Subset funcional testado (commit/abort/read_committed); sem markers no log, estado de txn em memória, sem fencing completo |
+| Kafka Streams/ksqlDB | Runtime é biblioteca do cliente, não do broker; primitivas que ele usa (txn/cooperative/ACL) existem, Streams em si não testado |
+| Kafka ACLs | Create/Describe/Delete persistidas; **enforcement** de ACL nas operações não implementado |
+| cooperative-sticky | Assignor do cliente funciona (sticky testado); broker ecoa protocolo, sem rebalance cooperativo server-side |
+| Kafka compressão | gzip/snappy/lz4 OK (codecs std próprios); **zstd não** — FSE/Huffman exigiria crate fora da lista permitida, erro claro |
+| Kafka SASL | PLAIN + SCRAM-SHA-256 (full); minimal só PLAIN |
+| Kafka versões flexíveis | ApiVersions v4, Metadata v9, Produce v9, Fetch v12, SaslAuthenticate v2; demais APIs capadas na última não-flexível |
+| Cliente Kafka real | **kafka-python 3.0.13 testado** (admin/produce/consume/commit/compressão/SCRAM/txn/ACL/sticky); librdkafka/Java não testados |
+| SQS/SNS boto3 real | **boto3 1.45.8 testado** (SQS JSON+batch, SNS fanout SQS/email, SigV4 ok/403) |
+| SNS email | SMTP plain (sem TLS/auth); sem SMTP configurado enfileira em tópico interno |
+| SQS estado de fila | Persistido (`sqs.tsv`, restart testado); escrita síncrona por request, sem WAL |
+| Raft/replicação | Subset: eleição+heartbeat+replicação de produce; sem log-matching/truncamento de conflito, membership ou snapshot |
+| OTLP export | OTLP/HTTP JSON (spans produce/aws); sem gRPC, sem amostragem |
+| sendfile zero-copy | `FETCH_SENDFILE` nativo; fetch Kafka continua via buffer (framing) |
+| Orçamentos RAM/CPU | RSS ocioso ~3.3 MB; 1k conexões RSS 19 MB, fetch p99 2.71 ms medidos |
+| SNI/CRL/OCSP | SNI multi-cert e CRL testados com openssl; OCSP staple carregado de arquivo DER (resposta real do responder é responsabilidade do operador) |
 
 ## Testes
 
 ```bash
-cargo test                        # 9 testes (unit + integração)
+cargo test                        # unit + integração (incl. codecs)
 cargo test --no-default-features  # minimal
 cargo clippy --all-targets -- -D warnings
+pip install kafka-python boto3 python-snappy lz4
+python tests-real/test_real_clients.py  # kafka-python + boto3 reais
+python tests-real/test_extras.py        # compressão/SCRAM/txn/ACL/SMTP/OTLP/Raft/sendfile/restart
+python tests-real/test_tls.py           # SNI/mTLS/CRL/OCSP
+python tests-real/bench_1k.py           # 1k conexões, RSS, p50/p99
 ```
 
 Cobertura: storage+recovery com cauda corrompida, protocolo nativo via TCP,
@@ -95,8 +120,8 @@ RecordBatch round-trip 1000 registros, APIs Kafka produce/fetch/metadata/grupo,
 SQS visibility/delete, SNS→SQS fanout, métricas/health, SigV4
 (válido/adulterado/janela), config parser, CRC32/CRC32C conhecidos.
 
-## Roadmap v0.2
+## Roadmap v0.3
 
-Teste com kafka-python + boto3 reais e correção do que quebrar; SCRAM-SHA-256;
-estado SQS durável; OTLP/HTTP; benchmark de rede (não só in-process) e 1k
-conexões; compressão gzip.
+Enforcement de ACL; markers de transação no log + estado durável; Raft com
+log-matching; zstd (exige exceção de dependência); teste librdkafka/Java;
+benchmark de rede produce/fetch; SMTP com TLS/auth.

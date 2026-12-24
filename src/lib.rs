@@ -4,11 +4,14 @@
     deprecated
 )]
 pub mod broker;
+pub mod codec;
 pub mod config;
 pub mod http_aws;
 pub mod kafka;
 pub mod native;
 pub mod obs;
+pub mod raft;
+pub mod scram;
 pub mod sigv4;
 pub mod storage;
 pub mod tls;
@@ -27,11 +30,26 @@ pub static RELOAD: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_sighup(_sig: i32) {
     RELOAD.store(true, Ordering::SeqCst);
 }
+#[cfg(unix)]
+extern "C" fn on_sigterm(_sig: i32) {
+    // SAFETY: _exit is async-signal-safe.
+    unsafe { libc_exit(0) }
+}
+#[cfg(unix)]
+unsafe fn libc_exit(code: i32) -> ! {
+    extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: terminating process on SIGTERM.
+    unsafe { _exit(code) }
+}
 pub fn install_sighup() {
     #[cfg(unix)]
-    // SAFETY: handler only sets an AtomicBool (async-signal-safe).
+    // SAFETY: handlers only set an AtomicBool / call _exit (async-signal-safe).
     unsafe {
         libc_signal(1, on_sighup as *const () as usize);
+        libc_signal(15, on_sigterm as *const () as usize);
+        libc_signal(2, on_sigterm as *const () as usize);
     }
 }
 #[cfg(unix)]
@@ -86,8 +104,16 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
             } else {
                 ""
             };
-            match tls::server_config(&listener.cert, &listener.key, ca, alpn)
-                .and_then(|cfg| tls::accept_tls(stream, cfg))
+            match tls::server_config_ex(
+                &listener.cert,
+                &listener.key,
+                ca,
+                alpn,
+                &listener.certs_dir,
+                &listener.crl,
+                &listener.ocsp,
+            )
+            .and_then(|cfg| tls::accept_tls(stream, cfg))
             {
                 Ok(c) => c,
                 Err(e) => {
@@ -137,7 +163,8 @@ fn handle_listener_conn(broker: Arc<Broker>, listener: Listener, stream: std::ne
             }
         }
         _ => {
-            let _ = native::handle_conn(&broker, &mut conn);
+            let fd = conn.raw_fd();
+            let _ = native::handle_conn_fd(&broker, &mut conn, fd);
         }
     }
     let _ = conn.flush();
@@ -213,6 +240,28 @@ pub fn serve(cfg: Config) -> std::io::Result<Arc<Broker>> {
                 }
             }
         });
+    }
+    // OTLP/HTTP exporter (if configured): drain span queue every 5s.
+    if !cfg.otlp_endpoint.is_empty() {
+        let b = broker.clone();
+        let ep = cfg.otlp_endpoint.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let spans: Vec<String> = {
+                let mut q = b.spans.lock().unwrap();
+                std::mem::take(&mut *q)
+            };
+            if spans.is_empty() {
+                continue;
+            }
+            let body = format!("{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"lumenmq\"}}}}]}},\"scopeSpans\":[{{\"scope\":{{\"name\":\"lumenmq\"}},\"spans\":[{}]}}]}}]}}", spans.join(","));
+            let _ = tls::http_post(&ep, "application/json", body.as_bytes());
+        });
+    }
+    // Raft subset: election + heartbeat among raft_peers (native protocol).
+    if !cfg.raft_peers.is_empty() {
+        let b = broker.clone();
+        std::thread::spawn(move || crate::raft::run(b));
     }
     Ok(broker)
 }

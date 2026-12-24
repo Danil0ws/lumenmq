@@ -38,3 +38,16 @@ auth = "none"
 
 [access_keys]
 # AKIDEXAMPLE = "change-me"
+
+# Optional extras:
+# smtp_host = "127.0.0.1"
+# smtp_port = 25
+# smtp_from = "lumenmq@localhost"
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# raft_id = 1
+# raft_peers = "127.0.0.1:9092"
+# Listener TLS extras: certs_dir = "certs"  (certs/<hostname>/server.cert|key|ocsp.der)
+#                      crl = "crl.pem"
+#                      ocsp = "ocsp.der"
+# [sasl_users]
+# alice = "change-me"

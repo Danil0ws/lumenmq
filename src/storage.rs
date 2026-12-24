@@ -447,6 +447,47 @@ impl PartitionLog {
         }
         Ok(out)
     }
+    /// Contiguous raw log range for sendfile fetch: (file, start_pos, byte_len).
+    pub fn raw_range(&self, from: i64, max_bytes: usize) -> Option<(File, u64, usize)> {
+        for seg in &self.segments {
+            let (_, start_pos) = seg.index.lookup(from);
+            let mut f = File::open(&seg.log_path).ok()?;
+            let mut pos = start_pos;
+            let mut range_start: Option<u64> = None;
+            let mut range_end = start_pos;
+            while pos + 8 <= seg.size {
+                f.seek(SeekFrom::Start(pos)).ok()?;
+                let mut hdr = [0u8; 8];
+                f.read_exact(&mut hdr).ok()?;
+                let len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as u64;
+                if len > 64 * 1024 * 1024 {
+                    break;
+                }
+                // record offset is first 8 payload bytes
+                let mut ob = [0u8; 8];
+                f.read_exact(&mut ob).ok()?;
+                let off = i64::from_be_bytes(ob);
+                if off >= from {
+                    if range_start.is_none() {
+                        range_start = Some(pos);
+                    }
+                    if (pos + 8 + len) - range_start.unwrap() > max_bytes as u64
+                        && range_end > range_start.unwrap()
+                    {
+                        break;
+                    }
+                    range_end = pos + 8 + len;
+                }
+                pos += 8 + len;
+            }
+            if let Some(st) = range_start {
+                if range_end > st {
+                    return Some((f, st, (range_end - st) as usize));
+                }
+            }
+        }
+        None
+    }
     pub fn earliest(&self) -> i64 {
         self.segments.first().map(|s| s.base_offset).unwrap_or(0)
     }

@@ -117,6 +117,9 @@ fn topic_arn(region: &str, name: &str) -> String {
     format!("arn:aws:sns:{region}:000000000000:{name}")
 }
 fn name_from_arn(arn: &str) -> String {
+    if arn.contains('/') {
+        return arn.rsplit('/').next().unwrap_or(arn).to_string();
+    }
     arn.rsplit(':').next().unwrap_or(arn).to_string()
 }
 fn md5ish(s: &str) -> String {
@@ -189,6 +192,17 @@ pub fn handle_aws(
     auth: &str,
     host: &str,
 ) -> (u16, &'static str, String) {
+    let out = handle_aws_inner(broker, req, auth, host);
+    broker.save_sqs();
+    broker.add_span("aws", "");
+    out
+}
+fn handle_aws_inner(
+    broker: &Arc<Broker>,
+    req: &HttpRequest,
+    auth: &str,
+    host: &str,
+) -> (u16, &'static str, String) {
     let trace = trace_id_from(req.header("traceparent"));
     if auth == "sigv4" {
         let now = now_ms() / 1000;
@@ -255,6 +269,47 @@ pub fn handle_aws(
     } else {
         params.extend(parse_form(&req.body));
     }
+    if is_json {
+        // SQS JSON protocol: Entries:[{Id,MessageBody,...}] / Delete entries
+        let mut rest = body_str.as_str();
+        let mut i = 1;
+        while let Some(pos) = rest.find("\"MessageBody\"") {
+            let seg = &rest[..pos];
+            let id = seg
+                .rfind("\"Id\"")
+                .and_then(|p| json_str(&seg[p..], "Id"))
+                .unwrap_or_else(|| i.to_string());
+            if let Some(body) = json_str(&rest[pos..], "MessageBody") {
+                params.push((format!("SendMessageBatchRequestEntry.{i}.Id"), id));
+                params.push((
+                    format!("SendMessageBatchRequestEntry.{i}.MessageBody"),
+                    body,
+                ));
+            }
+            rest = &rest[pos + 13..];
+            i += 1;
+        }
+        let mut rest = body_str.as_str();
+        let mut i = 1;
+        while let Some(pos) = rest.find("\"ReceiptHandle\"") {
+            let seg = &rest[..pos];
+            if seg.contains("\"Entries\"") {
+                let id = seg
+                    .rfind("\"Id\"")
+                    .and_then(|p| json_str(&seg[p..], "Id"))
+                    .unwrap_or_else(|| i.to_string());
+                if let Some(rh) = json_str(&rest[pos..], "ReceiptHandle") {
+                    params.push((format!("DeleteMessageBatchRequestEntry.{i}.Id"), id));
+                    params.push((
+                        format!("DeleteMessageBatchRequestEntry.{i}.ReceiptHandle"),
+                        rh,
+                    ));
+                    i += 1;
+                }
+            }
+            rest = &rest[pos + 15..];
+        }
+    }
     let action = get(&params, "Action").unwrap_or("").to_string();
     log("debug", "aws", &format!("action={action}"), &trace);
     let region = broker.cfg.region.clone();
@@ -266,8 +321,27 @@ pub fn handle_aws(
         }
         get(params, "QueueName").unwrap_or("").to_string()
     };
+    let sns_action = matches!(
+        action.as_str(),
+        "CreateTopic"
+            | "DeleteTopic"
+            | "ListTopics"
+            | "Publish"
+            | "Subscribe"
+            | "Unsubscribe"
+            | "ListSubscriptions"
+            | "ListSubscriptionsByTopic"
+            | "ConfirmSubscription"
+            | "SetSubscriptionAttributes"
+            | "GetSubscriptionAttributes"
+    );
     let xml = |inner: String| {
-        (200, "text/xml", format!("<?xml version=\"1.0\"?><{action}Response xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\"><{action}Result>{inner}</{action}Result><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></{action}Response>", broker.next_id("req")))
+        let ns = if sns_action {
+            "http://sns.amazonaws.com/doc/2010-03-31/"
+        } else {
+            "http://queue.amazonaws.com/doc/2012-11-05/"
+        };
+        (200, "text/xml", format!("<?xml version=\"1.0\"?><{action}Response xmlns=\"{ns}\"><{action}Result>{inner}</{action}Result><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></{action}Response>", broker.next_id("req")))
     };
     match action.as_str() {
         // ---------- SQS ----------
@@ -376,6 +450,7 @@ pub fn handle_aws(
         "SendMessageBatch" => {
             let name = queue_name(&params);
             let mut entries = String::new();
+            let mut batch_json: Vec<(String, String, String)> = Vec::new();
             let mut i = 1;
             loop {
                 let body = p(&format!("SendMessageBatchRequestEntry.{i}.MessageBody"));
@@ -391,10 +466,20 @@ pub fn handle_aws(
                     String::new(),
                     0,
                 );
+                batch_json.push((entry_id.clone(), id.clone(), md5.clone()));
                 entries += &format!("<SendMessageBatchResultEntry><Id>{entry_id}</Id><MessageId>{id}</MessageId><MD5OfMessageBody>{md5}</MD5OfMessageBody></SendMessageBatchResultEntry>");
                 i += 1;
             }
-            xml(entries)
+            if is_json {
+                let items: Vec<String> = batch_json.iter().map(|(id, mid, md5)| format!("{{\"Id\":\"{id}\",\"MessageId\":\"{mid}\",\"MD5OfMessageBody\":\"{md5}\"}}")).collect();
+                (
+                    200,
+                    "application/x-amz-json-1.0",
+                    format!("{{\"Successful\":[{}],\"Failed\":[]}}", items.join(",")),
+                )
+            } else {
+                xml(entries)
+            }
         }
         "ReceiveMessage" => {
             let name = queue_name(&params);
@@ -549,15 +634,16 @@ pub fn handle_aws(
                 .iter()
                 .filter_map(|t| t.strip_prefix("sns-").map(|s| s.to_string()))
                 .collect();
-            xml(names
-                .iter()
-                .map(|n| {
-                    format!(
-                        "<Topics><TopicArn>{}</TopicArn></Topics>",
+            xml(format!(
+                "<Topics>{}</Topics>",
+                names
+                    .iter()
+                    .map(|n| format!(
+                        "<member><TopicArn>{}</TopicArn></member>",
                         topic_arn(&region, n)
-                    )
-                })
-                .collect())
+                    ))
+                    .collect::<String>()
+            ))
         }
         "Publish" => {
             let arn = if !p("TopicArn").is_empty() {
@@ -640,7 +726,7 @@ pub fn handle_aws(
         }
         "ListSubscriptions" | "ListSubscriptionsByTopic" => {
             let subs = broker.subs.lock().unwrap();
-            xml(subs.iter().map(|s| format!("<Subscriptions><SubscriptionArn>{}</SubscriptionArn><Protocol>{}</Protocol><Endpoint>{}</Endpoint><TopicArn>{}</TopicArn></Subscriptions>", s.arn, s.protocol, xml_escape(&s.endpoint), topic_arn(&region, &s.topic))).collect())
+            xml(format!("<Subscriptions>{}</Subscriptions>", subs.iter().map(|s| format!("<member><SubscriptionArn>{}</SubscriptionArn><Protocol>{}</Protocol><Endpoint>{}</Endpoint><TopicArn>{}</TopicArn></member>", s.arn, s.protocol, xml_escape(&s.endpoint), topic_arn(&region, &s.topic))).collect::<String>()))
         }
         "SetSubscriptionAttributes" | "GetSubscriptionAttributes" => xml(String::new()),
         "" => (
@@ -818,6 +904,29 @@ fn sns_fanout(broker: &Arc<Broker>, topic: &str, message: &str, subject: &str, m
                     0,
                 );
             }
+            "email" | "email-json" => {
+                if broker.cfg.smtp_host.is_empty() {
+                    sqs_send(
+                        broker,
+                        &format!("sns-email-{}", s.topic),
+                        message.to_string(),
+                        String::new(),
+                        String::new(),
+                        0,
+                    );
+                } else {
+                    let (host, port, from) = (
+                        broker.cfg.smtp_host.clone(),
+                        broker.cfg.smtp_port,
+                        broker.cfg.smtp_from.clone(),
+                    );
+                    let (to, subj, body) =
+                        (s.endpoint.clone(), subject.to_string(), message.to_string());
+                    std::thread::spawn(move || {
+                        let _ = smtp_send(&host, port, &from, &to, &subj, &body);
+                    });
+                }
+            }
             "http" | "https" => {
                 let payload = format!("{{\"Type\":\"Notification\",\"MessageId\":\"{msg_id}\",\"TopicArn\":\"{}\",\"Subject\":\"{}\",\"Message\":\"{}\"}}", topic_arn(&broker.cfg.region, topic), json_escape(subject), json_escape(message));
                 let ep = s.endpoint.clone();
@@ -836,22 +945,55 @@ fn sns_fanout(broker: &Arc<Broker>, topic: &str, message: &str, subject: &str, m
                     }
                 });
             }
-            "email" => {
-                log(
-                    "info",
-                    "sns",
-                    &format!("email subscription {} queued (no SMTP in v0.1)", s.endpoint),
-                    "",
-                );
-                let _ = broker.produce(
-                    &format!("sns-email-{topic}"),
-                    0,
-                    s.endpoint.into_bytes(),
-                    message.as_bytes().to_vec(),
-                    vec![],
-                );
-            }
             _ => {}
         }
     }
+}
+
+/// Minimal SMTP client (plain, no TLS/auth): EHLO/MAIL/RCPT/DATA.
+pub fn smtp_send(
+    host: &str,
+    port: u16,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let stream = std::net::TcpStream::connect((host, port))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut w = stream;
+    fn expect(reader: &mut BufReader<std::net::TcpStream>, code: &str) -> io::Result<()> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.starts_with(code) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("smtp: {line}"),
+            ))
+        }
+    }
+    let mut line = String::new();
+    expect(&mut reader, "220")?;
+    write!(w, "EHLO lumenmq\r\n")?;
+    // consume multiline 250-...250
+    loop {
+        line.clear();
+        reader.read_line(&mut line)?;
+        if line.starts_with("250 ") || line.is_empty() {
+            break;
+        }
+    }
+    write!(w, "MAIL FROM:<{from}>\r\n")?;
+    expect(&mut reader, "250")?;
+    write!(w, "RCPT TO:<{to}>\r\n")?;
+    expect(&mut reader, "250")?;
+    write!(w, "DATA\r\n")?;
+    expect(&mut reader, "354")?;
+    write!(w, "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n", body.replace("\n.", "\n.."))?;
+    expect(&mut reader, "250")?;
+    write!(w, "QUIT\r\n")?;
+    Ok(())
 }

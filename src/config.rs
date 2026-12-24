@@ -9,6 +9,9 @@ pub struct Listener {
     pub cert: String,
     pub key: String,
     pub client_ca: String,
+    pub certs_dir: String,
+    pub crl: String,
+    pub ocsp: String,
 }
 impl Default for Listener {
     fn default() -> Self {
@@ -21,6 +24,9 @@ impl Default for Listener {
             cert: String::new(),
             key: String::new(),
             client_ca: String::new(),
+            certs_dir: String::new(),
+            crl: String::new(),
+            ocsp: String::new(),
         }
     }
 }
@@ -38,7 +44,14 @@ pub struct Config {
     pub admin_token: String,
     pub listeners: Vec<Listener>,
     pub access_keys: HashMap<String, String>,
+    pub sasl_users: HashMap<String, String>,
     pub region: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_from: String,
+    pub otlp_endpoint: String,
+    pub raft_id: u64,
+    pub raft_peers: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -81,6 +94,13 @@ impl Default for Config {
                 },
             ],
             access_keys: HashMap::new(),
+            sasl_users: HashMap::new(),
+            smtp_host: String::new(),
+            smtp_port: 25,
+            smtp_from: "lumenmq@localhost".into(),
+            otlp_endpoint: String::new(),
+            raft_id: 0,
+            raft_peers: String::new(),
         }
     }
 }
@@ -117,6 +137,10 @@ pub fn parse(text: &str) -> Config {
             cfg.access_keys.insert(key.to_string(), val);
             continue;
         }
+        if section == "sasl_users" {
+            cfg.sasl_users.insert(key.to_string(), val);
+            continue;
+        }
         if let Some(l) = cur.as_mut() {
             match key {
                 "name" => l.name = val,
@@ -127,6 +151,9 @@ pub fn parse(text: &str) -> Config {
                 "cert" => l.cert = val,
                 "key" => l.key = val,
                 "client_ca" => l.client_ca = val,
+                "certs_dir" => l.certs_dir = val,
+                "crl" => l.crl = val,
+                "ocsp" => l.ocsp = val,
                 _ => {}
             }
             continue;
@@ -144,6 +171,12 @@ pub fn parse(text: &str) -> Config {
             "fsync_on_produce" => cfg.fsync_on_produce = val == "true",
             "admin_token" | "token" => cfg.admin_token = val,
             "region" => cfg.region = val,
+            "smtp_host" => cfg.smtp_host = val,
+            "smtp_port" => cfg.smtp_port = val.parse().unwrap_or(25),
+            "smtp_from" => cfg.smtp_from = val,
+            "otlp_endpoint" => cfg.otlp_endpoint = val,
+            "raft_id" => cfg.raft_id = val.parse().unwrap_or(0),
+            "raft_peers" => cfg.raft_peers = val,
             _ => {}
         }
     }
