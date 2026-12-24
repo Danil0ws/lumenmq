@@ -132,11 +132,116 @@ fn queue_url(https: bool, host: &str, name: &str) -> String {
     )
 }
 
+fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str, String) {
+    if admin_unauthorized(broker, req) {
+        return (401, "application/json", "{\"error\":\"unauthorized\"}".into());
+    }
+    let path = req.path.trim_end_matches('/');
+    if req.method == "GET" && path == "/schemas" {
+        let reg = broker.schemas.lock().unwrap();
+        let mut items = Vec::new();
+        for rec in reg.by_id.values() {
+            items.push(format!(
+                "{{\"id\":{},\"subject\":\"{}\",\"version\":{},\"schema\":{}}}",
+                rec.id,
+                crate::util::json_escape(&rec.subject),
+                rec.version,
+                rec.schema
+            ));
+        }
+        items.sort();
+        return (200, "application/json", format!("{{\"schemas\":[{}]}}", items.join(",")));
+    }
+    if req.method == "GET" {
+        if let Some(id) = path.strip_prefix("/schemas/ids/") {
+            let reg = broker.schemas.lock().unwrap();
+            return match id.parse::<u32>().ok().and_then(|id| reg.by_id.get(&id)) {
+                Some(rec) => (
+                    200,
+                    "application/json",
+                    format!(
+                        "{{\"id\":{},\"subject\":\"{}\",\"version\":{},\"schema\":{}}}",
+                        rec.id,
+                        crate::util::json_escape(&rec.subject),
+                        rec.version,
+                        rec.schema
+                    ),
+                ),
+                None => (404, "application/json", "{\"error\":\"schema not found\"}".into()),
+            };
+        }
+        if let Some(subject) = path.strip_prefix("/schemas/") {
+            let reg = broker.schemas.lock().unwrap();
+            return match reg.latest(subject) {
+                Some(rec) => (
+                    200,
+                    "application/json",
+                    format!(
+                        "{{\"id\":{},\"subject\":\"{}\",\"version\":{},\"dataschema\":\"lumenmq://schemas/ids/{}\",\"schema\":{}}}",
+                        rec.id,
+                        crate::util::json_escape(&rec.subject),
+                        rec.version,
+                        rec.id,
+                        rec.schema
+                    ),
+                ),
+                None => (404, "application/json", "{\"error\":\"schema not found\"}".into()),
+            };
+        }
+    }
+    if req.method == "POST" {
+        let subject = path.strip_prefix("/schemas/").unwrap_or("").to_string();
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        let (subject, schema) = if subject.is_empty() {
+            let parsed = crate::json::parse(&body).ok();
+            let subject = parsed
+                .as_ref()
+                .and_then(|v| v.get("subject"))
+                .and_then(crate::json::Json::as_str)
+                .unwrap_or("")
+                .to_string();
+            let schema = parsed
+                .as_ref()
+                .and_then(|v| v.get("schema"))
+                .map(crate::json::Json::stringify)
+                .unwrap_or(body.clone());
+            (subject, schema)
+        } else {
+            (subject, body)
+        };
+        if subject.is_empty() {
+            return (400, "application/json", "{\"error\":\"subject required\"}".into());
+        }
+        let compat = broker.live_cfg().schema_compat;
+        let dir = broker.data_dir.clone();
+        let mut reg = broker.schemas.lock().unwrap();
+        return match reg.register(&dir, &subject, &schema, &compat) {
+            Ok(rec) => (
+                200,
+                "application/json",
+                format!(
+                    "{{\"id\":{},\"subject\":\"{}\",\"version\":{},\"dataschema\":\"lumenmq://schemas/ids/{}\"}}",
+                    rec.id, crate::util::json_escape(&rec.subject), rec.version, rec.id
+                ),
+            ),
+            Err(e) => (
+                409,
+                "application/json",
+                format!("{{\"error\":\"{}\"}}", crate::util::json_escape(&e)),
+            ),
+        };
+    }
+    (405, "application/json", "{\"error\":\"method not allowed\"}".into())
+}
+
 fn admin_unauthorized(broker: &Arc<Broker>, req: &HttpRequest) -> bool {
     let token = broker.live_cfg().admin_token;
     !token.is_empty() && req.header("x-admin-token") != Some(token.as_str())
 }
 pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str, String) {
+    if req.path == "/schemas" || req.path.starts_with("/schemas/") {
+        return handle_schemas(broker, req);
+    }
     match req.path.as_str() {
         "/healthz" => {
             if broker.shutting_down.load(Ordering::SeqCst) {
@@ -220,7 +325,11 @@ pub fn handle_aws(
 ) -> (u16, &'static str, String) {
     let out = handle_aws_inner(broker, req, auth, host, https);
     broker.save_sqs();
-    broker.add_span("aws", "");
+    broker.trace(
+        "aws",
+        req.header("traceparent").unwrap_or(""),
+        &[("rpc.system", "aws-api")],
+    );
     out
 }
 fn handle_aws_inner(
@@ -272,6 +381,8 @@ fn handle_aws_inner(
             "SubscriptionArn",
             "MessageGroupId",
             "MessageDeduplicationId",
+            "FifoQueue",
+            "ContentBasedDeduplication",
             "AttributeName",
             "AttributeValue",
         ] {
@@ -402,23 +513,28 @@ fn handle_aws_inner(
                     "<Error><Code>MissingParameter</Code></Error>".into(),
                 );
             }
-            let fifo = name.ends_with(".fifo");
-            broker
-                .queues
-                .lock()
-                .unwrap()
-                .entry(name.clone())
-                .or_insert_with(|| SqsQueue {
-                    name: name.clone(),
-                    fifo,
-                    visibility_secs: 30,
-                    delay_secs: 0,
-                    dlq: String::new(),
-                    max_receive: 0,
-                    messages: VecDeque::new(),
-                    dedup: HashMap::new(),
-                    attrs: HashMap::new(),
-                });
+            let mut fifo_attr = p("FifoQueue").eq_ignore_ascii_case("true");
+            let mut i = 1;
+            loop {
+                let an = p(&format!("Attribute.{i}.Name"));
+                if an.is_empty() {
+                    break;
+                }
+                if an == "FifoQueue" && p(&format!("Attribute.{i}.Value")).eq_ignore_ascii_case("true")
+                {
+                    fifo_attr = true;
+                }
+                i += 1;
+            }
+            let fifo = name.ends_with(".fifo") || fifo_attr || broker.live_cfg().fifo;
+            if fifo && !name.ends_with(".fifo") && !broker.live_cfg().fifo {
+                return (
+                    400,
+                    "text/xml",
+                    "<Error><Code>InvalidParameterValue</Code><Message>FIFO queue name must end with .fifo</Message></Error>".into(),
+                );
+            }
+            ensure_queue(broker, &name, fifo);
             let _ = broker.create_topic(&format!("sqs-{name}"), if fifo { 1 } else { 4 });
             if is_json {
                 (
@@ -477,6 +593,13 @@ fn handle_aws_inner(
         "SendMessage" => {
             let name = queue_name(&params);
             let body = p("MessageBody");
+            if (name.ends_with(".fifo") || broker.live_cfg().fifo) && p("MessageGroupId").is_empty() {
+                return (
+                    400,
+                    "text/xml",
+                    "<Error><Code>MissingParameter</Code><Message>MessageGroupId required for FIFO</Message></Error>".into(),
+                );
+            }
             let attrs = collect_message_attributes(&params, "");
             let md5_attrs = md5_message_attributes(&attrs);
             let (id, md5) = sqs_send(
@@ -639,7 +762,18 @@ fn handle_aws_inner(
                 .get(&name)
                 .map(|q| (q.messages.len(), q.visibility_secs))
                 .unwrap_or((0, 30));
-            xml(format!("<Attribute><Name>QueueArn</Name><Value>{}</Value></Attribute><Attribute><Name>ApproximateNumberOfMessages</Name><Value>{count}</Value></Attribute><Attribute><Name>VisibilityTimeout</Name><Value>{vis}</Value></Attribute>", queue_arn(&region, &name)))
+            let fifo = queues.get(&name).map(|q| q.fifo).unwrap_or(false);
+            let dlq = queues.get(&name).map(|q| q.dlq.clone()).unwrap_or_default();
+            let max_receive = queues.get(&name).map(|q| q.max_receive).unwrap_or(0);
+            let redrive = if dlq.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<Attribute><Name>RedrivePolicy</Name><Value>{{\"deadLetterTargetArn\":\"{}\",\"maxReceiveCount\":\"{max_receive}\"}}</Value></Attribute>",
+                    queue_arn(&region, &dlq)
+                )
+            };
+            xml(format!("<Attribute><Name>QueueArn</Name><Value>{}</Value></Attribute><Attribute><Name>ApproximateNumberOfMessages</Name><Value>{count}</Value></Attribute><Attribute><Name>VisibilityTimeout</Name><Value>{vis}</Value></Attribute><Attribute><Name>FifoQueue</Name><Value>{fifo}</Value></Attribute>{redrive}", queue_arn(&region, &name)))
         }
         "SetQueueAttributes" => {
             let name = queue_name(&params);
@@ -818,15 +952,80 @@ fn handle_aws_inner(
     }
 }
 
+fn dlq_name(queue: &str) -> String {
+    if let Some(base) = queue.strip_suffix(".fifo") {
+        format!("{base}-dlq.fifo")
+    } else {
+        format!("{queue}-dlq")
+    }
+}
+
+fn ensure_queue(broker: &Arc<Broker>, name: &str, fifo: bool) {
+    let cfg = broker.live_cfg();
+    let auto = cfg.sqs_auto_dlq && !name.contains("-dlq");
+    let dlq = if auto { dlq_name(name) } else { String::new() };
+    {
+        let mut queues = broker.queues.lock().unwrap();
+        let q = queues.entry(name.to_string()).or_insert_with(|| SqsQueue {
+            name: name.into(),
+            fifo,
+            visibility_secs: 30,
+            delay_secs: 0,
+            dlq: String::new(),
+            max_receive: 0,
+            messages: VecDeque::new(),
+            dedup: HashMap::new(),
+            attrs: HashMap::new(),
+        });
+        q.fifo = q.fifo || fifo;
+        if auto && q.dlq.is_empty() {
+            q.dlq = dlq.clone();
+            q.max_receive = cfg.sqs_max_receive.max(1);
+        }
+    }
+    if auto {
+        let mut queues = broker.queues.lock().unwrap();
+        queues.entry(dlq.clone()).or_insert_with(|| SqsQueue {
+            name: dlq,
+            fifo,
+            visibility_secs: 30,
+            delay_secs: 0,
+            dlq: String::new(),
+            max_receive: 0,
+            messages: VecDeque::new(),
+            dedup: HashMap::new(),
+            attrs: HashMap::new(),
+        });
+    }
+}
+
 fn sqs_send(
     broker: &Arc<Broker>,
     queue: &str,
     body: String,
-    group: String,
-    dedup_id: String,
+    mut group: String,
+    mut dedup_id: String,
     delay_secs: i64,
     attrs: Vec<crate::broker::SqsAttr>,
 ) -> (String, String) {
+    let fifo = queue.ends_with(".fifo") || broker.live_cfg().fifo;
+    ensure_queue(broker, queue, fifo);
+    if fifo && group.is_empty() {
+        group = "default".into();
+    }
+    if fifo && dedup_id.is_empty() {
+        let content_based = broker
+            .queues
+            .lock()
+            .unwrap()
+            .get(queue)
+            .and_then(|q| q.attrs.get("ContentBasedDeduplication").cloned())
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        if content_based {
+            dedup_id = md5_body(&body);
+        }
+    }
     let id = broker.next_id("sqs");
     let md5 = md5_body(&body);
     let _ = broker.produce(
@@ -843,7 +1042,7 @@ fn sqs_send(
     let mut queues = broker.queues.lock().unwrap();
     let q = queues.entry(queue.to_string()).or_insert_with(|| SqsQueue {
         name: queue.into(),
-        fifo: queue.ends_with(".fifo"),
+        fifo: queue.ends_with(".fifo") || broker.live_cfg().fifo,
         visibility_secs: 30,
         delay_secs: 0,
         dlq: String::new(),
@@ -885,9 +1084,11 @@ fn sqs_receive(
     max: usize,
     visibility: Option<i64>,
 ) -> Vec<SqsMessage> {
+    broker.redrive_dlq();
     let now = now_ms();
     let mut out = Vec::new();
     let mut dlq_moves: Vec<(String, SqsMessage)> = Vec::new();
+    let backoff_ms = broker.live_cfg().sqs_retry_backoff_ms as i64;
     {
         let mut queues = broker.queues.lock().unwrap();
         let Some(q) = queues.get_mut(queue) else {
@@ -913,9 +1114,10 @@ fn sqs_receive(
                 m.visible_at = i64::MAX;
                 continue;
             }
+            let retry = m.receive_count;
             m.receive_count += 1;
             m.receipt = broker.next_id("receipt");
-            m.visible_at = now + vis * 1000;
+            m.visible_at = now + vis * 1000 + backoff_ms * retry as i64;
             if q.fifo && !m.group.is_empty() {
                 blocked_groups.insert(m.group.clone());
             }

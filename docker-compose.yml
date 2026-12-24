@@ -5,7 +5,7 @@ name: lumenmq-compose
 services:
   lumenmq:
     build: .
-    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-v0.3-release-246b}
+    image: ${LUMENMQ_IMAGE:-ghcr.io/danil0ws/lumenmq:cursor-cloudevents-schema-246b}
     pull_policy: missing
     restart: unless-stopped
     ports:

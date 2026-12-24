@@ -96,7 +96,9 @@ fn storage_append_fetch_recovery() {
         }
         let recs = b.fetch("orders", 0, 90, 20, 1 << 20);
         assert_eq!(recs.len(), 10);
-        assert_eq!(recs[0].value, b"v90");
+        let stored = String::from_utf8_lossy(&recs[0].value);
+        assert!(stored.contains("\"specversion\":\"1.0\""), "{stored}");
+        assert!(stored.contains("v90"), "{stored}");
         b.commit_offset("g1", "orders", 0, 42);
     }
     // Corrupt tail -> recovery truncates at first invalid record.
@@ -1182,4 +1184,102 @@ fn raft_leader_replicates_and_follower_rejects_produce() {
             "{port} missing replica"
         );
     }
+}
+
+#[test]
+fn cloudevents_normalize_and_schema_registry() {
+    let mut cfg = temp_cfg("cloudevents");
+    cfg.listeners.clear();
+    let broker = Broker::open(cfg).unwrap();
+    broker.create_topic("events", 1).unwrap();
+    broker
+        .produce("events", 0, b"k".to_vec(), b"{\"n\":1}".to_vec(), vec![])
+        .unwrap();
+    let recs = broker.fetch("events", 0, 0, 10, 1 << 20);
+    let stored = String::from_utf8_lossy(&recs[0].value);
+    assert!(stored.contains("\"specversion\":\"1.0\""), "{stored}");
+    assert!(stored.contains("\"data\":{\"n\":1}"), "{stored}");
+
+    let schema = r#"{"type":"record","name":"User","fields":[{"name":"id","type":"string"},{"name":"email","type":"string"}]}"#;
+    let rec = broker
+        .schemas
+        .lock()
+        .unwrap()
+        .register(&broker.data_dir, "user", schema, "backward")
+        .unwrap();
+    let event = format!(
+        "{{\"specversion\":\"1.0\",\"id\":\"1\",\"source\":\"/app\",\"type\":\"user.created\",\"dataschema\":\"lumenmq://schemas/ids/{}\",\"datacontenttype\":\"application/json\",\"data\":{{\"id\":\"u1\",\"email\":\"a@b.c\"}}}}",
+        rec.id
+    );
+    broker
+        .produce("events", 0, b"k".to_vec(), event.into_bytes(), vec![])
+        .unwrap();
+    let bad = format!(
+        "{{\"specversion\":\"1.0\",\"id\":\"2\",\"source\":\"/app\",\"type\":\"user.created\",\"dataschema\":\"lumenmq://schemas/ids/{}\",\"datacontenttype\":\"application/json\",\"data\":{{\"id\":\"u1\"}}}}",
+        rec.id
+    );
+    let err = broker
+        .produce("events", 0, b"k".to_vec(), bad.into_bytes(), vec![])
+        .unwrap_err();
+    assert!(err.contains("missing field email"), "{err}");
+}
+
+#[test]
+fn kafka_cloudevents_keeps_value_and_sets_headers() {
+    let broker = Broker::open(temp_cfg("ce-kafka")).unwrap();
+    broker.create_topic("t1", 1).unwrap();
+    broker
+        .produce(
+            "t1",
+            0,
+            b"k".to_vec(),
+            b"hello-kafka".to_vec(),
+            vec![("__lumen_kafka".into(), b"1".to_vec())],
+        )
+        .unwrap();
+    let recs = broker.fetch("t1", 0, 0, 10, 1 << 20);
+    assert_eq!(recs[0].value, b"hello-kafka");
+    assert!(recs[0]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "ce-specversion" && v == b"1.0"));
+}
+
+#[test]
+fn sqs_fifo_and_auto_dlq() {
+    let mut cfg = temp_cfg("fifo-dlq");
+    cfg.sqs_retry_backoff_ms = 0;
+    cfg.listeners[0].bind = "127.0.0.1:19892".into();
+    cfg.listeners[1].bind = "127.0.0.1:19893".into();
+    cfg.listeners[2].bind = "127.0.0.1:19894".into();
+    let broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let created = http(
+        19893,
+        "Action=CreateQueue&QueueName=jobs.fifo&Attribute.1.Name=FifoQueue&Attribute.1.Value=true",
+    );
+    assert!(created.contains("jobs.fifo"), "{created}");
+    let sent = http(
+        19893,
+        "Action=SendMessage&QueueName=jobs.fifo&MessageBody=one&MessageGroupId=g1&MessageDeduplicationId=d1",
+    );
+    assert!(sent.contains("MessageId"), "{sent}");
+    let recv = http(
+        19893,
+        "Action=ReceiveMessage&QueueName=jobs.fifo&VisibilityTimeout=0",
+    );
+    assert!(recv.contains("one"), "{recv}");
+
+    let cfg_note = http(19893, "Action=CreateQueue&QueueName=work");
+    assert!(cfg_note.contains("work"), "{cfg_note}");
+    http(19893, "Action=SendMessage&QueueName=work&MessageBody=poison");
+    for _ in 0..6 {
+        let _ = http(
+            19893,
+            "Action=ReceiveMessage&QueueName=work&VisibilityTimeout=0",
+        );
+    }
+    let dlq = http(19893, "Action=ReceiveMessage&QueueName=work-dlq&VisibilityTimeout=1");
+    assert!(dlq.contains("poison"), "{dlq}");
+    drop(broker);
 }

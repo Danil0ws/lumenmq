@@ -593,6 +593,11 @@ fn produce_set(
                             format!("{}:{}", batch.producer_id, batch.producer_epoch).into_bytes(),
                         ));
                     }
+                    h.push(("__lumen_kafka".into(), b"1".to_vec()));
+                    if !h.iter().any(|(name, _)| name.eq_ignore_ascii_case("traceparent")) {
+                        let ctx = crate::otel::context("");
+                        h.push(("traceparent".into(), ctx.traceparent.into_bytes()));
+                    }
                     match broker.produce(topic, partition, k, v, h) {
                         Ok((_, off)) => {
                             if base < 0 {

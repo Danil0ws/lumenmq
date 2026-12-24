@@ -4,13 +4,17 @@
     deprecated
 )]
 pub mod broker;
+pub mod cloudevents;
 pub mod codec;
 pub mod config;
+pub mod json;
 pub mod http_aws;
 pub mod kafka;
 pub mod native;
 pub mod obs;
+pub mod otel;
 pub mod raft;
+pub mod schema;
 pub mod scram;
 pub mod sigv4;
 pub mod storage;
@@ -277,12 +281,15 @@ pub fn serve(mut cfg: Config) -> std::io::Result<Arc<Broker>> {
             }
         });
     }
-    // OTLP/HTTP exporter (if configured): drain span queue every 5s.
-    if !cfg.otlp_endpoint.is_empty() {
+    // OTLP/HTTP tracer: drain spans every 5s when otlp_endpoint is set.
+    {
         let b = broker.clone();
-        let ep = cfg.otlp_endpoint.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            let ep = b.live_cfg().otlp_endpoint;
+            if ep.is_empty() {
+                continue;
+            }
             let spans: Vec<String> = {
                 let mut q = b.spans.lock().unwrap();
                 std::mem::take(&mut *q)
@@ -290,7 +297,7 @@ pub fn serve(mut cfg: Config) -> std::io::Result<Arc<Broker>> {
             if spans.is_empty() {
                 continue;
             }
-            let body = format!("{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"lumenmq\"}}}}]}},\"scopeSpans\":[{{\"scope\":{{\"name\":\"lumenmq\"}},\"spans\":[{}]}}]}}]}}", spans.join(","));
+            let body = crate::otel::export_body(&spans);
             let _ = tls::http_post(&ep, "application/json", body.as_bytes());
         });
     }
