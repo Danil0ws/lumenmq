@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.83-bookworm AS build
+FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY examples ./examples
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN useradd --system --home /var/lib/lumenmq --shell /usr/sbin/nologin lumenmq \
