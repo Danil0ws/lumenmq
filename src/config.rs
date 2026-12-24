@@ -281,4 +281,32 @@ mod tests {
         assert!(c.sasl_users.contains_key("bob"));
         assert!(notes.iter().any(|n| n.contains("restart")));
     }
+    #[test]
+    fn staging_config_binds_beyond_localhost_with_auth() {
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.staging.toml"))
+                .expect("config.staging.toml");
+        let c = parse(&text);
+        assert!(!c.advertised_host.is_empty());
+        assert!(!c.sasl_users.is_empty());
+        assert!(!c.access_keys.is_empty());
+        let kafka = c.listeners.iter().find(|l| l.protocol == "kafka").unwrap();
+        assert!(kafka.bind.starts_with("0.0.0.0:"), "{}", kafka.bind);
+        assert_eq!(kafka.auth, "sasl");
+        let aws = c
+            .listeners
+            .iter()
+            .find(|l| l.protocol == "aws-http")
+            .unwrap();
+        assert!(aws.bind.starts_with("0.0.0.0:"), "{}", aws.bind);
+        assert_eq!(aws.auth, "sigv4");
+        let local = parse(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap(),
+        );
+        assert!(local
+            .listeners
+            .iter()
+            .all(|l| l.bind.starts_with("127.0.0.1:")));
+        assert!(local.listeners.iter().all(|l| l.auth == "none"));
+    }
 }

@@ -466,3 +466,120 @@ fn queue_url_https_when_tls_flag() {
         "{body}"
     );
 }
+
+#[test]
+fn kafka_apiversions_allowed_produce_blocked_before_sasl() {
+    let mut cfg = temp_cfg("sasl-gate");
+    cfg.listeners = vec![Listener {
+        name: "kafka".into(),
+        bind: "127.0.0.1:19793".into(),
+        protocol: "kafka".into(),
+        auth: "sasl".into(),
+        ..Default::default()
+    }];
+    cfg.sasl_users.insert("alice".into(), "wonderland".into());
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut s = TcpStream::connect("127.0.0.1:19793").unwrap();
+    let resp = kafka_rpc(&mut s, 18, 0, 1, &[]);
+    assert_eq!(i16::from_be_bytes(resp[4..6].try_into().unwrap()), 0);
+    let mut produce = Writer::default();
+    produce.i16(-1);
+    produce.i16(1);
+    produce.i32(1000);
+    produce.i32(0);
+    let resp = kafka_rpc(&mut s, 0, 7, 2, &produce.b);
+    assert!(
+        resp.windows(2).any(|x| x == 58i16.to_be_bytes()),
+        "produce before SASL must fail: {resp:?}"
+    );
+}
+
+#[test]
+fn sqs_advertises_host_and_receive_md5() {
+    let mut cfg = temp_cfg("aws-adv");
+    cfg.advertised_host = "mq.staging.test".into();
+    cfg.listeners = vec![Listener {
+        name: "aws".into(),
+        bind: "0.0.0.0:19843".into(),
+        protocol: "aws-http".into(),
+        ..Default::default()
+    }];
+    let _broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let created = http(
+        19843,
+        "Action=CreateQueue&QueueName=advq&Version=2012-11-05",
+    );
+    assert!(
+        created.contains("http://mq.staging.test:19843/000000000000/advq"),
+        "{created}"
+    );
+    assert!(!created.contains("0.0.0.0"), "{created}");
+    http(
+        19843,
+        "Action=SendMessage&QueueUrl=http://x/000000000000/advq&MessageBody=hello-sqs",
+    );
+    let recv = http(
+        19843,
+        "Action=ReceiveMessage&QueueUrl=http://x/000000000000/advq&MaxNumberOfMessages=1",
+    );
+    assert!(
+        recv.contains("<MD5OfBody>ed617544a510d7a83f2d551dce6dd03c</MD5OfBody>"),
+        "{recv}"
+    );
+}
+
+#[test]
+fn empty_sigv4_keys_refuse_start() {
+    let mut cfg = temp_cfg("sigv4-empty");
+    cfg.listeners = vec![Listener {
+        name: "aws".into(),
+        bind: "127.0.0.1:19844".into(),
+        protocol: "aws-http".into(),
+        auth: "sigv4".into(),
+        ..Default::default()
+    }];
+    assert!(lumenmq::serve(cfg).is_err());
+}
+
+#[test]
+fn healthz_fails_after_shutdown() {
+    let mut cfg = temp_cfg("health-down");
+    cfg.listeners = vec![Listener {
+        name: "admin".into(),
+        bind: "127.0.0.1:19890".into(),
+        protocol: "http".into(),
+        ..Default::default()
+    }];
+    let broker = lumenmq::serve(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(http_get(19890, "/healthz").contains("200"));
+    broker.begin_shutdown();
+    let health = http_get(19890, "/healthz");
+    assert!(
+        health.contains("503") || health.contains("shutting down"),
+        "{health}"
+    );
+}
+
+#[test]
+fn packaging_files_exist() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    for rel in [
+        "Dockerfile",
+        "config.staging.toml",
+        "packaging/lumenmq.service",
+    ] {
+        let p = std::path::Path::new(root).join(rel);
+        assert!(p.is_file(), "missing {rel}");
+    }
+    let docker = std::fs::read_to_string(std::path::Path::new(root).join("Dockerfile")).unwrap();
+    assert!(docker.contains("config.staging.toml"));
+    assert!(docker.contains("SIGTERM"));
+    let unit =
+        std::fs::read_to_string(std::path::Path::new(root).join("packaging/lumenmq.service"))
+            .unwrap();
+    assert!(unit.contains("ExecReload="));
+    assert!(unit.contains("KillSignal=SIGTERM"));
+}

@@ -157,6 +157,7 @@ pip install kafka-python boto3 python-snappy lz4
 python tests-real/test_real_clients.py  # kafka-python + boto3 reais
 python tests-real/test_extras.py        # compressão/SCRAM/txn/ACL/SMTP/OTLP/Raft/sendfile/restart
 python tests-real/test_tls.py           # SNI/mTLS/CRL/OCSP
+python tests-real/test_homologacao.py   # staging/SASL/MD5/SIGHUP/SIGTERM
 python tests-real/bench_1k.py           # 1k conexões, RSS, p50/p99
 ```
 

@@ -1880,5 +1880,8 @@ pub fn handle_conn<S: Read + Write>(
         stream.write_all(&(out.b.len() as i32).to_be_bytes())?;
         stream.write_all(&out.b)?;
         stream.flush()?;
+        if require_sasl && sasl.authenticated.is_empty() && api != 17 && api != 18 && api != 36 {
+            return Ok(());
+        }
     }
 }
