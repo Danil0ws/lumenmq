@@ -122,7 +122,8 @@ jobs:
           docker compose up -d --build
           python3 deploy/compose/smoke.py
           docker compose down -v
-          image="ghcr.io/danil0ws/lumenmq:${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          ref="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          image="ghcr.io/danil0ws/lumenmq:${ref//\//-}"
           for i in $(seq 1 36); do
             if docker pull "$image"; then
               break
