@@ -20,16 +20,23 @@ cargo build --release --no-default-features   # minimal (sem TLS)
 desenvolvimento e testes. Homologação/staging usa `config.staging.toml`:
 listeners Kafka/SQS/admin em `0.0.0.0`, `advertised_host` preenchido,
 Kafka `auth = sasl` com `[sasl_users]`, SQS `auth = sigv4` com
-`[access_keys]`. Troque os `CHANGE_ME_*` antes de subir. SASL com lista de
-usuários vazia recusa o start.
+`[access_keys]`, TLS ligado em Kafka e AWS. Troque os `CHANGE_ME_*` antes de
+subir: o start recusa placeholder em senha, token ou secret. SASL com lista
+de usuários vazia recusa o start. O protocolo nativo fica em `127.0.0.1`;
+bind nativo fora de loopback com `auth = none` recusa o start.
 
 Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 `kafka`, `aws-http` (SQS+SNS), `http` (admin: `/healthz`, `/readyz`,
-`/metrics`, `/debug/vars`). Cada um com `tls = off|tls|mtls` e
-`auth = none|mtls|sigv4|sasl`. `advertise` no listener (ou `advertised_host`
+`/metrics`, `/debug/vars`, `/debug/threads`). Cada um com `tls = off|on|tls|mtls` e
+`auth = none|mtls|sigv4|sasl`. `auth = "mtls"` exige certificado de cliente
+do mesmo modo que `tls = "mtls"`. `advertise` no listener (ou `advertised_host`
 global) define o host anunciado no Metadata Kafka e no `QueueUrl` SQS quando
 o bind é `0.0.0.0`/`::`. Com TLS no listener AWS, o `QueueUrl` sai em
-`https://`.
+`https://`. Com `admin_token` preenchido, `/metrics` e `/debug/*` exigem o
+header `X-Admin-Token`. Com `admin_token` vazio, o listener admin é forçado
+para `127.0.0.1` e o start registra o aviso. `max_connections` limita
+conexões simultâneas no accept. `flush_bytes` dispara o group-commit quando
+os bytes sujos da partição atingem o limiar, além de `flush_interval_ms`.
 
 ### Docker
 
@@ -37,12 +44,16 @@ o bind é `0.0.0.0`/`::`. Com TLS no listener AWS, o `QueueUrl` sai em
 docker build -t lumenmq .
 docker run --rm -p 9090:9090 -p 9093:9093 -p 8443:8443 \
   -v lumenmq-data:/var/lib/lumenmq \
+  -v "$PWD/config.staging.toml:/etc/lumenmq/config.toml:ro" \
+  -v "$PWD/tls:/etc/lumenmq/tls:ro" \
   lumenmq
 ```
 
-A imagem copia `config.staging.toml` para `/etc/lumenmq/config.toml`. Monte
-um config próprio e os certificados se for usar TLS. `SIGTERM` faz flush do
-estado durável antes de sair.
+A imagem não traz config nem credencial padrão. Sem o volume de
+`/etc/lumenmq/config.toml` o processo recusa o start. Monte um config com
+segredos reais (substitua os `CHANGE_ME_*` de `config.staging.toml`) e os
+certificados em `/etc/lumenmq/tls`. `SIGTERM` faz flush do estado durável
+antes de sair.
 
 ### systemd
 
@@ -76,7 +87,7 @@ antigo permanece e o log avisa.
   ApiVersions v0–v4, Metadata v0–v9 (flexível), Produce v0–v9 (flexível),
   Fetch v0–v12 (flexível, long-poll), ListOffsets, OffsetCommit/Fetch,
   FindCoordinator, JoinGroup/SyncGroup/Heartbeat/LeaveGroup (range/roundrobin/
-  sticky/cooperative via assignor do cliente), CreateTopics/DeleteTopics,
+  sticky via assignor do cliente), CreateTopics/DeleteTopics,
   DescribeConfigs, DescribeGroups/ListGroups, **transações** (InitProducerId/
   AddPartitionsToTxn/AddOffsetsToTxn/EndTxn/TxnOffsetCommit, read_committed
   filtra abortadas, dedup idempotente por pid+sequence), **ACLs**
@@ -108,7 +119,8 @@ antigo permanece e o log avisa.
   nativo. Não é Raft completo (ver limites).
 - **OTLP/HTTP**: `otlp_endpoint` exporta spans (produce/aws) em batch JSON.
 - **sendfile**: comando nativo `FETCH_SENDFILE` entrega o range bruto do log
-  via `sendfile(2)` zero-copy (fallback pread fora de socket plain).
+  via `sendfile(2)` zero-copy apenas em socket plain do protocolo nativo
+  (fallback pread fora de socket plain; TLS e fetch Kafka não usam sendfile).
 - **Observabilidade**: `/metrics` Prometheus (contadores atômicos, histogramas
   p50/p99, lag por grupo, disco), `/healthz` (liveness; 503 no shutdown),
   `/readyz` (503 se storage/listeners não estão prontos ou o processo está
@@ -126,15 +138,17 @@ binário: 2.4 MB · RSS ocioso: ~3.3 MB
 
 Reproduzir: `cargo run --release --example bench`.
 
-## Limites reais vs spec v2.0
+## Limites reais do subconjunto v0.2
 
 | Item | Estado |
 |---|---|
-| Kafka transações | Subset funcional testado (commit/abort/read_committed); sem markers no log, estado de txn em memória, sem fencing completo |
-| Kafka Streams/ksqlDB | Runtime é biblioteca do cliente, não do broker; primitivas que ele usa (txn/cooperative/ACL) existem, Streams em si não testado |
+| Kafka transações | Subset funcional testado (commit/abort/read_committed); `AddOffsetsToTxn` é stub; sem markers no log, estado de txn em memória, sem fencing completo |
+| producer_seq | Dedup idempotente por pid+sequence só em RAM; some no restart |
+| Kafka Streams/ksqlDB | Runtime é biblioteca do cliente, não do broker; primitivas que ele usa (txn/sticky/ACL) existem, Streams em si não testado |
 | Kafka ACLs | Create/Describe/Delete persistidas; **enforcement** de ACL nas operações não implementado |
-| cooperative-sticky | Assignor do cliente funciona (sticky testado); broker ecoa protocolo, sem rebalance cooperativo server-side |
-| Kafka compressão | gzip/snappy/lz4 OK (codecs std próprios); **zstd não** — FSE/Huffman exigiria crate fora da lista permitida, erro claro |
+| sticky assignor | Assignor sticky do cliente funciona (teste real); cooperative-sticky não é exercitado neste repositório |
+| Kafka compressão | gzip/snappy/lz4 de entrada são descomprimidos; o fetch atual devolve RecordBatch descomprimido; **zstd não** — FSE/Huffman exigiria crate fora da lista permitida, erro claro |
+| CreateTopics RF | `replication_factor` é lido e ignorado; Metadata anuncia RF=1 |
 | Kafka SASL | PLAIN + SCRAM-SHA-256 (full); minimal só PLAIN. Com `auth = sasl` a autenticação é obrigatória depois do handshake; `[sasl_users]` vazio não abre o broker |
 | Kafka versões flexíveis | ApiVersions v4, Metadata v9, Produce v9, Fetch v12, SaslAuthenticate v2; demais APIs capadas na última não-flexível |
 | Cliente Kafka real | **kafka-python 3.0.13 testado** (admin/produce/consume/commit/compressão/SCRAM/txn/ACL/sticky); librdkafka/Java não testados |
@@ -143,19 +157,19 @@ Reproduzir: `cargo run --release --example bench`.
 | SQS estado de fila | Persistido (`sqs.tsv`, restart testado); escrita síncrona por request, sem WAL |
 | Raft/replicação | Subset: eleição+heartbeat+replicação de produce; sem log-matching/truncamento de conflito, membership ou snapshot |
 | OTLP export | OTLP/HTTP JSON (spans produce/aws); sem gRPC, sem amostragem |
-| sendfile zero-copy | `FETCH_SENDFILE` nativo; fetch Kafka continua via buffer (framing) |
+| sendfile zero-copy | `FETCH_SENDFILE` nativo só em socket plain; fetch Kafka continua via buffer (framing) |
 | Orçamentos RAM/CPU | RSS ocioso ~3.3 MB; 1k conexões RSS 19–20 MB, fetch p99 0.29–0.46 ms medidos |
 | SNI/CRL/OCSP | SNI multi-cert e CRL testados com openssl; OCSP staple carregado de arquivo DER (resposta real do responder é responsabilidade do operador) |
 
 ## Testes
 
 ```bash
-cargo test                        # unit + integração (incl. codecs, SASL, MD5, health)
+cargo test                        # unit + integração (41 testes: 32 do v0.2.0 + hardening)
 cargo test --no-default-features  # minimal
 cargo clippy --all-targets -- -D warnings
 pip install kafka-python boto3 python-snappy lz4
 python tests-real/test_real_clients.py  # kafka-python + boto3 reais
-python tests-real/test_extras.py        # compressão/SCRAM/txn/ACL/SMTP/OTLP/Raft/sendfile/restart
+python tests-real/test_extras.py        # compressão/SCRAM/txn/ACL/sticky/SMTP/OTLP/Raft/sendfile/restart
 python tests-real/test_tls.py           # SNI/mTLS/CRL/OCSP
 python tests-real/test_homologacao.py   # staging/SASL/MD5/SIGHUP/SIGTERM
 python tests-real/bench_1k.py           # 1k conexões, RSS, p50/p99
@@ -170,7 +184,7 @@ SQS visibility/delete, SNS→SQS fanout, métricas/health, SigV4
 
 LumenMQ v0.2 validado com clientes reais
 
-- kafka-python + boto3: 6/6; extras 9/9; TLS/SNI/mTLS/CRL 4/4; cargo 17/17; CI verde
+- kafka-python + boto3: 6/6; extras 9/9; TLS/SNI/mTLS/CRL 4/4; cargo test 32 testes no v0.2.0 (41 após o hardening); CI verde
 - 1k conexões: RSS 19–20 MB, fetch p99 0,29–0,46 ms
 - Implementados: transações subset, ACLs, sticky, gzip/snappy/lz4, SCRAM, versões flexíveis, SNS email, SQS persistente, Raft subset, OTLP, sendfile, SNI/CRL
 

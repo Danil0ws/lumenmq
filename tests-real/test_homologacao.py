@@ -64,6 +64,8 @@ def main():
     def staging_files():
         staging = open(os.path.join(ROOT, "config.staging.toml")).read()
         assert "0.0.0.0" in staging and 'auth = "sasl"' in staging and 'auth = "sigv4"' in staging
+        assert 'tls = "on"' in staging or 'tls = "tls"' in staging or 'tls = "mtls"' in staging
+        assert 'bind = "127.0.0.1:9092"' in staging
         local = open(os.path.join(ROOT, "config.toml")).read()
         assert "127.0.0.1" in local
         for rel in ("Dockerfile", "packaging/lumenmq.service"):

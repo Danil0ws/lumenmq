@@ -132,6 +132,10 @@ fn queue_url(https: bool, host: &str, name: &str) -> String {
     )
 }
 
+fn admin_unauthorized(broker: &Arc<Broker>, req: &HttpRequest) -> bool {
+    let token = broker.live_cfg().admin_token;
+    !token.is_empty() && req.header("x-admin-token") != Some(token.as_str())
+}
 pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str, String) {
     match req.path.as_str() {
         "/healthz" => {
@@ -149,6 +153,9 @@ pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static s
             }
         }
         "/metrics" => {
+            if admin_unauthorized(broker, req) {
+                return (401, "text/plain", "unauthorized\n".into());
+            }
             let topics = broker.topic_names();
             let parts: usize = topics
                 .iter()
@@ -168,8 +175,7 @@ pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static s
             )
         }
         "/debug/vars" => {
-            let token = broker.live_cfg().admin_token;
-            if !token.is_empty() && req.header("x-admin-token") != Some(token.as_str()) {
+            if admin_unauthorized(broker, req) {
                 return (
                     401,
                     "application/json",
@@ -188,14 +194,19 @@ pub fn handle_admin(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static s
                 ),
             )
         }
-        "/debug/threads" => (
-            200,
-            "text/plain",
-            format!(
-                "main + acceptors + {} workers + flush + gc (blocking threads, no async)\n",
-                broker.cfg.workers
-            ),
-        ),
+        "/debug/threads" => {
+            if admin_unauthorized(broker, req) {
+                return (401, "text/plain", "unauthorized\n".into());
+            }
+            (
+                200,
+                "text/plain",
+                format!(
+                    "main + acceptors + max_connections={} + flush + gc (blocking threads, no async)\n",
+                    broker.live_cfg().max_connections
+                ),
+            )
+        }
         _ => (404, "text/plain", "not found\n".into()),
     }
 }
