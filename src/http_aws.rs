@@ -134,7 +134,11 @@ fn queue_url(https: bool, host: &str, name: &str) -> String {
 
 fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str, String) {
     if admin_unauthorized(broker, req) {
-        return (401, "application/json", "{\"error\":\"unauthorized\"}".into());
+        return (
+            401,
+            "application/json",
+            "{\"error\":\"unauthorized\"}".into(),
+        );
     }
     let path = req.path.trim_end_matches('/');
     if req.method == "GET" && path == "/schemas" {
@@ -150,7 +154,11 @@ fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str
             ));
         }
         items.sort();
-        return (200, "application/json", format!("{{\"schemas\":[{}]}}", items.join(",")));
+        return (
+            200,
+            "application/json",
+            format!("{{\"schemas\":[{}]}}", items.join(",")),
+        );
     }
     if req.method == "GET" {
         if let Some(id) = path.strip_prefix("/schemas/ids/") {
@@ -167,7 +175,11 @@ fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str
                         rec.schema
                     ),
                 ),
-                None => (404, "application/json", "{\"error\":\"schema not found\"}".into()),
+                None => (
+                    404,
+                    "application/json",
+                    "{\"error\":\"schema not found\"}".into(),
+                ),
             };
         }
         if let Some(subject) = path.strip_prefix("/schemas/") {
@@ -210,7 +222,11 @@ fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str
             (subject, body)
         };
         if subject.is_empty() {
-            return (400, "application/json", "{\"error\":\"subject required\"}".into());
+            return (
+                400,
+                "application/json",
+                "{\"error\":\"subject required\"}".into(),
+            );
         }
         let compat = broker.live_cfg().schema_compat;
         let dir = broker.data_dir.clone();
@@ -231,7 +247,11 @@ fn handle_schemas(broker: &Arc<Broker>, req: &HttpRequest) -> (u16, &'static str
             ),
         };
     }
-    (405, "application/json", "{\"error\":\"method not allowed\"}".into())
+    (
+        405,
+        "application/json",
+        "{\"error\":\"method not allowed\"}".into(),
+    )
 }
 
 fn admin_unauthorized(broker: &Arc<Broker>, req: &HttpRequest) -> bool {
@@ -520,7 +540,8 @@ fn handle_aws_inner(
                 if an.is_empty() {
                     break;
                 }
-                if an == "FifoQueue" && p(&format!("Attribute.{i}.Value")).eq_ignore_ascii_case("true")
+                if an == "FifoQueue"
+                    && p(&format!("Attribute.{i}.Value")).eq_ignore_ascii_case("true")
                 {
                     fifo_attr = true;
                 }
@@ -593,7 +614,8 @@ fn handle_aws_inner(
         "SendMessage" => {
             let name = queue_name(&params);
             let body = p("MessageBody");
-            if (name.ends_with(".fifo") || broker.live_cfg().fifo) && p("MessageGroupId").is_empty() {
+            if (name.ends_with(".fifo") || broker.live_cfg().fifo) && p("MessageGroupId").is_empty()
+            {
                 return (
                     400,
                     "text/xml",

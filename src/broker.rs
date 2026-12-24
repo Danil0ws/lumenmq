@@ -645,17 +645,15 @@ impl Broker {
             );
         }
     }
-    pub fn enqueue_sqs(
-        &self,
-        queue: &str,
-        body: String,
-        group: String,
-        attrs: Vec<SqsAttr>,
-    ) {
+    pub fn enqueue_sqs(&self, queue: &str, body: String, group: String, attrs: Vec<SqsAttr>) {
         let id = self.next_id("sqs");
         let _ = self.produce(
             &format!("sqs-{queue}"),
-            if group.is_empty() { -1 } else { (fnv1a(group.as_bytes()) % 4) as i32 },
+            if group.is_empty() {
+                -1
+            } else {
+                (fnv1a(group.as_bytes()) % 4) as i32
+            },
             group.clone().into_bytes(),
             body.clone().into_bytes(),
             vec![],

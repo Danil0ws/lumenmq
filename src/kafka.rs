@@ -594,7 +594,10 @@ fn produce_set(
                         ));
                     }
                     h.push(("__lumen_kafka".into(), b"1".to_vec()));
-                    if !h.iter().any(|(name, _)| name.eq_ignore_ascii_case("traceparent")) {
+                    if !h
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+                    {
                         let ctx = crate::otel::context("");
                         h.push(("traceparent".into(), ctx.traceparent.into_bytes()));
                     }

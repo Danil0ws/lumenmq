@@ -1272,14 +1272,20 @@ fn sqs_fifo_and_auto_dlq() {
 
     let cfg_note = http(19893, "Action=CreateQueue&QueueName=work");
     assert!(cfg_note.contains("work"), "{cfg_note}");
-    http(19893, "Action=SendMessage&QueueName=work&MessageBody=poison");
+    http(
+        19893,
+        "Action=SendMessage&QueueName=work&MessageBody=poison",
+    );
     for _ in 0..6 {
         let _ = http(
             19893,
             "Action=ReceiveMessage&QueueName=work&VisibilityTimeout=0",
         );
     }
-    let dlq = http(19893, "Action=ReceiveMessage&QueueName=work-dlq&VisibilityTimeout=1");
+    let dlq = http(
+        19893,
+        "Action=ReceiveMessage&QueueName=work-dlq&VisibilityTimeout=1",
+    );
     assert!(dlq.contains("poison"), "{dlq}");
     drop(broker);
 }

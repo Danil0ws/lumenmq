@@ -122,11 +122,15 @@ impl<'a> Parser<'a> {
                         b'r' => raw.push(b'\r'),
                         b't' => raw.push(b'\t'),
                         b'u' => {
-                            let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4).ok_or("bad unicode")?)
-                                .map_err(|_| "bad unicode")?;
+                            let hex = std::str::from_utf8(
+                                self.b.get(self.i..self.i + 4).ok_or("bad unicode")?,
+                            )
+                            .map_err(|_| "bad unicode")?;
                             self.i += 4;
-                            let ch = char::from_u32(u32::from_str_radix(hex, 16).map_err(|_| "bad unicode")?)
-                                .ok_or("bad unicode")?;
+                            let ch = char::from_u32(
+                                u32::from_str_radix(hex, 16).map_err(|_| "bad unicode")?,
+                            )
+                            .ok_or("bad unicode")?;
                             let mut buf = [0u8; 4];
                             raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }

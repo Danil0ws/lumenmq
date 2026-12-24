@@ -53,7 +53,8 @@ pub fn start(name: &str, parent: &str, attrs: &[(&str, &str)]) -> String {
 }
 
 pub fn context(parent: &str) -> Context {
-    let (trace_id, parent_span_id) = parse_traceparent(parent).unwrap_or_else(|| (rand_hex(16), String::new()));
+    let (trace_id, parent_span_id) =
+        parse_traceparent(parent).unwrap_or_else(|| (rand_hex(16), String::new()));
     let span_id = rand_hex(8);
     let traceparent = format!("00-{trace_id}-{span_id}-01");
     Context {

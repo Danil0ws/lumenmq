@@ -47,16 +47,30 @@ impl Registry {
         };
         for line in text.lines() {
             if let Ok(v) = json::parse(line) {
-                let id = v.get("id").and_then(|n| match n {
-                    json::Json::Num(x) => Some(*x as u32),
-                    _ => None,
-                }).unwrap_or(0);
-                let version = v.get("version").and_then(|n| match n {
-                    json::Json::Num(x) => Some(*x as u32),
-                    _ => None,
-                }).unwrap_or(0);
-                let subject = v.get("subject").and_then(json::Json::as_str).unwrap_or("").to_string();
-                let schema = v.get("schema").and_then(json::Json::as_str).unwrap_or("").to_string();
+                let id = v
+                    .get("id")
+                    .and_then(|n| match n {
+                        json::Json::Num(x) => Some(*x as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let version = v
+                    .get("version")
+                    .and_then(|n| match n {
+                        json::Json::Num(x) => Some(*x as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let subject = v
+                    .get("subject")
+                    .and_then(json::Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let schema = v
+                    .get("schema")
+                    .and_then(json::Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if id == 0 || subject.is_empty() || schema.is_empty() {
                     continue;
                 }
@@ -92,7 +106,13 @@ impl Registry {
         )
     }
 
-    pub fn register(&mut self, dir: &Path, subject: &str, schema: &str, compat: &str) -> Result<SchemaRec, String> {
+    pub fn register(
+        &mut self,
+        dir: &Path,
+        subject: &str,
+        schema: &str,
+        compat: &str,
+    ) -> Result<SchemaRec, String> {
         parse_schema(schema)?;
         if let Some(ids) = self.subjects.get(subject) {
             if let Some(last) = ids.last().and_then(|id| self.by_id.get(id)) {
@@ -102,7 +122,11 @@ impl Registry {
                 check_compat(compat, &last.schema, schema)?;
             }
         }
-        let version = self.subjects.get(subject).map(|v| v.len() as u32 + 1).unwrap_or(1);
+        let version = self
+            .subjects
+            .get(subject)
+            .map(|v| v.len() as u32 + 1)
+            .unwrap_or(1);
         let rec = SchemaRec {
             id: self.next_id,
             subject: subject.to_string(),
@@ -111,7 +135,10 @@ impl Registry {
         };
         self.next_id += 1;
         Self::persist_line(dir, &rec).map_err(|e| e.to_string())?;
-        self.subjects.entry(subject.to_string()).or_default().push(rec.id);
+        self.subjects
+            .entry(subject.to_string())
+            .or_default()
+            .push(rec.id);
         self.by_id.insert(rec.id, rec.clone());
         Ok(rec)
     }
@@ -156,10 +183,16 @@ fn parse_type(v: &Json) -> Result<AvroType, String> {
     if let Some(s) = ty.as_str() {
         return match s {
             "record" => {
-                let fields = v.get("fields").and_then(Json::as_arr).ok_or("record missing fields")?;
+                let fields = v
+                    .get("fields")
+                    .and_then(Json::as_arr)
+                    .ok_or("record missing fields")?;
                 let mut out = Vec::new();
                 for f in fields {
-                    let name = f.get("name").and_then(Json::as_str).ok_or("field missing name")?;
+                    let name = f
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .ok_or("field missing name")?;
                     let ft = f.get("type").ok_or("field missing type")?;
                     out.push((name.to_string(), parse_type(ft)?));
                 }
@@ -204,7 +237,8 @@ fn compatible(reader_old: &AvroType, writer_new: &AvroType) -> Result<(), String
         (AvroType::Record(old_f), AvroType::Record(new_f)) => {
             for (name, ty) in old_f {
                 let Some((_, new_ty)) = new_f.iter().find(|(n, _)| n == name) else {
-                    if matches!(ty, AvroType::Union(u) if u.iter().any(|t| matches!(t, AvroType::Null))) {
+                    if matches!(ty, AvroType::Union(u) if u.iter().any(|t| matches!(t, AvroType::Null)))
+                    {
                         continue;
                     }
                     return Err(format!("backward incompatible: missing field {name}"));
@@ -214,7 +248,13 @@ fn compatible(reader_old: &AvroType, writer_new: &AvroType) -> Result<(), String
             Ok(())
         }
         (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b) => Ok(()),
-        (AvroType::Union(old_u), other) if old_u.iter().any(|t| std::mem::discriminant(t) == std::mem::discriminant(other)) => Ok(()),
+        (AvroType::Union(old_u), other)
+            if old_u
+                .iter()
+                .any(|t| std::mem::discriminant(t) == std::mem::discriminant(other)) =>
+        {
+            Ok(())
+        }
         _ => Err("backward incompatible: field type changed".into()),
     }
 }
@@ -241,7 +281,8 @@ fn validate_value(ty: &AvroType, data: &Json) -> Result<(), String> {
             for (name, ft) in fields {
                 match data.get(name) {
                     Some(v) => validate_value(ft, v)?,
-                    None if matches!(ft, AvroType::Union(u) if u.iter().any(|t| matches!(t, AvroType::Null))) => {}
+                    None if matches!(ft, AvroType::Union(u) if u.iter().any(|t| matches!(t, AvroType::Null))) =>
+                        {}
                     None => return Err(format!("missing field {name}")),
                 }
             }
@@ -295,28 +336,38 @@ fn read_value(ty: &AvroType, buf: &[u8], i: &mut usize) -> Result<(), String> {
         }
         AvroType::Float => {
             *i += 4;
-            if *i > buf.len() { Err("truncated avro".into()) } else { Ok(()) }
+            if *i > buf.len() {
+                Err("truncated avro".into())
+            } else {
+                Ok(())
+            }
         }
         AvroType::Double => {
             *i += 8;
-            if *i > buf.len() { Err("truncated avro".into()) } else { Ok(()) }
+            if *i > buf.len() {
+                Err("truncated avro".into())
+            } else {
+                Ok(())
+            }
         }
         AvroType::Bytes | AvroType::String => {
             let n = read_long(buf, i)? as usize;
             *i += n;
-            if *i > buf.len() { Err("truncated avro".into()) } else { Ok(()) }
-        }
-        AvroType::Array(inner) => {
-            loop {
-                let n = read_long(buf, i)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                for _ in 0..n {
-                    read_value(inner, buf, i)?;
-                }
+            if *i > buf.len() {
+                Err("truncated avro".into())
+            } else {
+                Ok(())
             }
         }
+        AvroType::Array(inner) => loop {
+            let n = read_long(buf, i)?;
+            if n == 0 {
+                return Ok(());
+            }
+            for _ in 0..n {
+                read_value(inner, buf, i)?;
+            }
+        },
         AvroType::Record(fields) => {
             for (_, ft) in fields {
                 read_value(ft, buf, i)?;

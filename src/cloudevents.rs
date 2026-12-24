@@ -50,7 +50,9 @@ pub fn admit(
 
 fn wrap(broker: &Broker, topic: &str, value: &[u8], kafka: bool) -> Event {
     let id = format!("{}-{}", topic, broker.next_id("ce"));
-    let data_json = std::str::from_utf8(value).ok().and_then(|s| json::parse(s).ok());
+    let data_json = std::str::from_utf8(value)
+        .ok()
+        .and_then(|s| json::parse(s).ok());
     Event {
         specversion: "1.0".into(),
         id,
@@ -85,7 +87,11 @@ fn parse_structured(value: &[u8]) -> Option<Event> {
         id: v.get("id").and_then(Json::as_str).unwrap_or("").into(),
         source: v.get("source").and_then(Json::as_str).unwrap_or("").into(),
         ty: v.get("type").and_then(Json::as_str).unwrap_or("").into(),
-        dataschema: v.get("dataschema").and_then(Json::as_str).unwrap_or("").into(),
+        dataschema: v
+            .get("dataschema")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .into(),
         datacontenttype: v
             .get("datacontenttype")
             .and_then(Json::as_str)
@@ -99,7 +105,10 @@ fn parse_structured(value: &[u8]) -> Option<Event> {
 fn parse_binary(value: &[u8], headers: &[(String, Vec<u8>)]) -> Option<Event> {
     let get = |name: &str| {
         headers.iter().find_map(|(k, v)| {
-            let key = k.strip_prefix("ce-").or_else(|| k.strip_prefix("ce_")).unwrap_or(k);
+            let key = k
+                .strip_prefix("ce-")
+                .or_else(|| k.strip_prefix("ce_"))
+                .unwrap_or(k);
             if key.eq_ignore_ascii_case(name) || k.eq_ignore_ascii_case(name) {
                 String::from_utf8(v.clone()).ok()
             } else {
