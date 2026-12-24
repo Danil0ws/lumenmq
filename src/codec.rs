@@ -3,9 +3,8 @@
 //! Kafka encodes the codec in the low 3 bits of the record batch attributes
 //! (`compression.type`): `0` none, `1` gzip, `2` snappy, `3` lz4, `4` zstd.
 //! This module turns the compressed batch payload back into the raw
-//! (uncompressed) batch bytes. It intentionally has no external dependencies:
-//! the rest of lumenmq builds with no compression crates, so every format
-//! below is decoded by hand.
+//! (uncompressed) batch bytes. gzip, snappy and lz4 are decoded by hand.
+//! zstd uses the pure-Rust `ruzstd` crate (the v0.3 dependency exception).
 //!
 //! Supported:
 //! * **gzip (1)** — RFC 1952 wrapper (header flags `FEXTRA`/`FNAME`/
@@ -23,14 +22,8 @@
 //!   bare LZ4 block for producers that emit one. A payload starting with the
 //!   frame/skippable magic is always parsed as a frame. Frames that require
 //!   a preset dictionary are rejected.
-//! * **zstd (4)** — **not supported**, by design. A correct zstd decoder
-//!   needs FSE (finite-state entropy) and Huffman table decoding plus
-//!   sequence execution; that is a large, subtle surface to hand-roll and
-//!   audit in a std-only module, and getting it subtly wrong would silently
-//!   corrupt batches. [`decompress`] therefore returns a clear error for
-//!   codec 4 instead of guessing. Supporting zstd means taking a dependency
-//!   (e.g. the `zstd` or pure-Rust `ruzstd` crate) and wiring it in here;
-//!   producers that need lumenmq today should use gzip/snappy/lz4.
+//! * **zstd (4)** — decoded with `ruzstd` (pure Rust). Output is capped at
+//!   [`MAX_DECOMPRESSED`].
 //!
 //! All decoders validate structure (lengths, offsets, checksums) and cap the
 //! decompressed size at [`MAX_DECOMPRESSED`] so a hostile or corrupt batch
@@ -44,23 +37,34 @@ pub const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024;
 ///
 /// `codec` is the Kafka compression codec id: `0` none (returned as-is),
 /// `1` gzip, `2` snappy (raw block or xerial framing), `3` lz4 (frame or raw
-/// block), `4` zstd. Zstd always returns an error: it is not implemented in
-/// this std-only module (see the module docs for why). Any other id is an
-/// error. Errors are human-readable strings prefixed with the format name.
+/// block), `4` zstd. Any other id is an error. Errors are human-readable
+/// strings prefixed with the format name.
 pub fn decompress(codec: i16, data: &[u8]) -> Result<Vec<u8>, String> {
     match codec {
         0 => Ok(data.to_vec()),
         1 => gzip_decompress(data),
         2 => snappy_decompress(data),
         3 => lz4_decompress(data),
-        4 => Err(
-            "zstd: decompression not supported in lumenmq (std-only codec module; \
-             zstd needs FSE/Huffman decoding from an external crate such as zstd or ruzstd) \
-             — reconfigure the producer to gzip, snappy or lz4"
-                .to_string(),
-        ),
+        4 => zstd_decompress(data),
         other => Err(format!("unknown Kafka compression codec id {other}")),
     }
+}
+
+fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder =
+        ruzstd::decoding::StreamingDecoder::new(data).map_err(|e| format!("zstd: {e}"))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder.read(&mut buf).map_err(|e| format!("zstd: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        check_cap(out.len(), n, "zstd")?;
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 fn check_cap(current: usize, adding: usize, what: &str) -> Result<(), String> {
@@ -944,14 +948,16 @@ mod tests {
         assert_eq!(decompress(0, b"raw").unwrap(), b"raw");
         assert!(decompress(99, b"x").unwrap_err().contains("unknown"));
         assert!(decompress(-1, b"x").unwrap_err().contains("unknown"));
-        // zstd magic, but the answer is the documented unsupported error
-        // regardless of payload.
-        let err = decompress(4, &[0x28, 0xB5, 0x2F, 0xFD, 0x00]).unwrap_err();
-        assert!(
-            err.contains("zstd") && err.contains("not supported"),
-            "{err}"
+        assert_eq!(
+            decompress(
+                4,
+                &unhex("28b52ffd201291000068656c6c6f207a737464206c756d656e6d71")
+            )
+            .unwrap(),
+            b"hello zstd lumenmq"
         );
-        assert!(decompress(4, b"").unwrap_err().contains("not supported"));
+        assert_eq!(decompress(4, &unhex("28b52ffd2000010000")).unwrap(), b"");
+        assert!(decompress(4, b"not-zstd").unwrap_err().contains("zstd"));
     }
 
     #[test]

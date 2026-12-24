@@ -41,6 +41,13 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(String, Vec<u8>)>> {
         buf[nl + 1.min(buf.len() - nl)..].to_vec(),
     )))
 }
+fn raft_token_ok(broker: &Broker, token: &[u8], token_len: usize) -> bool {
+    let expected = broker.cfg.raft_token.as_bytes();
+    if expected.is_empty() {
+        return token_len == 0 || token.is_empty();
+    }
+    token.len() == expected.len() && token == expected && token_len == expected.len()
+}
 pub fn handle_conn<S: Read + Write>(broker: &Arc<Broker>, stream: &mut S) -> io::Result<()> {
     handle_conn_fd(broker, stream, None)
 }
@@ -150,45 +157,57 @@ pub fn handle_conn_fd<S: Read + Write>(
             "RAFT_VOTE" => {
                 let term: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let cand: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
-                let mut raft = broker.raft.lock().unwrap();
-                let grant = term > raft.term
-                    || (term == raft.term && (raft.voted_for == -1 || raft.voted_for == cand));
-                if grant {
-                    raft.term = term;
-                    raft.voted_for = cand;
+                let last_index: u64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let last_term: u64 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let token_len: usize = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+                if !raft_token_ok(broker, &payload, token_len) {
+                    write_frame(stream, "ERR unauthorized", &[])?;
+                    continue;
                 }
-                write_frame(stream, &format!("OK {} {}", grant as u8, raft.term), &[])?;
+                let resp = crate::raft::handle_vote(broker, term, cand, last_index, last_term);
+                write_frame(stream, &resp, &[])?;
             }
             "RAFT_APPEND" => {
                 let term: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let leader: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
+                let prev_index: u64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let prev_term: u64 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let entry_index: u64 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let entry_term: u64 = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let leader_commit: u64 = parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let topic = parts.get(8).copied().unwrap_or("-");
+                let part: i32 = parts.get(9).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let keylen: usize = parts.get(10).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let token_len: usize = parts.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+                if payload.len() < keylen + token_len
+                    || !raft_token_ok(
+                        broker,
+                        &payload[payload.len().saturating_sub(token_len)..],
+                        token_len,
+                    )
                 {
-                    let mut raft = broker.raft.lock().unwrap();
-                    if term >= raft.term {
-                        raft.term = term;
-                        raft.leader = leader;
-                        raft.last_heartbeat_ms = crate::util::now_ms();
-                    }
+                    write_frame(stream, "ERR unauthorized", &[])?;
+                    continue;
                 }
-                if let Some(topic) = parts.get(3) {
-                    if *topic != "-" {
-                        let part: i32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let keylen: usize = parts
-                            .get(5)
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0)
-                            .min(payload.len());
-                        let _ = broker.produce(
-                            topic,
-                            part,
-                            payload[..keylen].to_vec(),
-                            payload[keylen..].to_vec(),
-                            vec![("raft".into(), b"1".to_vec())],
-                        );
-                        broker.raft.lock().unwrap().log_len += 1;
-                    }
-                }
-                write_frame(stream, "OK append", &[])?;
+                let body = &payload[..payload.len() - token_len];
+                let keylen = keylen.min(body.len());
+                let resp = crate::raft::handle_append(
+                    broker,
+                    crate::raft::AppendReq {
+                        term,
+                        leader,
+                        prev_index,
+                        prev_term,
+                        entry_index,
+                        entry_term,
+                        leader_commit,
+                        topic: topic.to_string(),
+                        partition: part,
+                        key: body[..keylen].to_vec(),
+                        value: body[keylen..].to_vec(),
+                    },
+                );
+                write_frame(stream, &resp, &[])?;
             }
             "TOPICS" => write_frame(
                 stream,

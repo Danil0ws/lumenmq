@@ -48,13 +48,20 @@ pub struct Config {
     pub listeners: Vec<Listener>,
     pub access_keys: HashMap<String, String>,
     pub sasl_users: HashMap<String, String>,
+    pub acl_enforce: bool,
+    pub super_users: Vec<String>,
     pub region: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_from: String,
+    pub smtp_user: String,
+    pub smtp_password: String,
+    pub smtp_tls: String,
+    pub smtp_tls_insecure: bool,
     pub otlp_endpoint: String,
     pub raft_id: u64,
     pub raft_peers: String,
+    pub raft_token: String,
     pub advertised_host: String,
     pub log_level: String,
     pub config_path: String,
@@ -102,12 +109,19 @@ impl Default for Config {
             ],
             access_keys: HashMap::new(),
             sasl_users: HashMap::new(),
+            acl_enforce: false,
+            super_users: Vec::new(),
             smtp_host: String::new(),
             smtp_port: 25,
             smtp_from: "lumenmq@localhost".into(),
+            smtp_user: String::new(),
+            smtp_password: String::new(),
+            smtp_tls: "off".into(),
+            smtp_tls_insecure: false,
             otlp_endpoint: String::new(),
             raft_id: 0,
             raft_peers: String::new(),
+            raft_token: String::new(),
             advertised_host: String::new(),
             log_level: String::new(),
             config_path: String::new(),
@@ -182,14 +196,27 @@ pub fn parse(text: &str) -> Config {
             "max_connections" => cfg.max_connections = val.parse().unwrap_or(cfg.max_connections),
             "flush_bytes" => cfg.flush_bytes = val.parse().unwrap_or(cfg.flush_bytes),
             "fsync_on_produce" => cfg.fsync_on_produce = val == "true",
+            "acl_enforce" => cfg.acl_enforce = val == "true",
+            "super_users" => {
+                cfg.super_users = val
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
             "admin_token" | "token" => cfg.admin_token = val,
             "region" => cfg.region = val,
             "smtp_host" => cfg.smtp_host = val,
             "smtp_port" => cfg.smtp_port = val.parse().unwrap_or(25),
             "smtp_from" => cfg.smtp_from = val,
+            "smtp_user" => cfg.smtp_user = val,
+            "smtp_password" => cfg.smtp_password = val,
+            "smtp_tls" => cfg.smtp_tls = val,
+            "smtp_tls_insecure" => cfg.smtp_tls_insecure = val == "true",
             "otlp_endpoint" => cfg.otlp_endpoint = val,
             "raft_id" => cfg.raft_id = val.parse().unwrap_or(0),
             "raft_peers" => cfg.raft_peers = val,
+            "raft_token" => cfg.raft_token = val,
             "advertised_host" | "advertised" => cfg.advertised_host = val,
             "log_level" => cfg.log_level = val,
             _ => {}
@@ -220,6 +247,12 @@ fn secret_placeholder(label: &str, value: &str) -> Option<String> {
 /// Startup checks: placeholders, native exposure, mTLS prerequisites, TLS material.
 pub fn validate(cfg: &Config) -> Result<(), String> {
     if let Some(e) = secret_placeholder("admin_token", &cfg.admin_token) {
+        return Err(e);
+    }
+    if let Some(e) = secret_placeholder("smtp_password", &cfg.smtp_password) {
+        return Err(e);
+    }
+    if let Some(e) = secret_placeholder("raft_token", &cfg.raft_token) {
         return Err(e);
     }
     for (k, v) in &cfg.sasl_users {
@@ -309,6 +342,8 @@ pub fn apply_reload(current: &mut Config, incoming: &Config) -> Vec<String> {
     current.advertised_host = incoming.advertised_host.clone();
     current.flush_bytes = incoming.flush_bytes;
     current.max_connections = incoming.max_connections;
+    current.acl_enforce = incoming.acl_enforce;
+    current.super_users = incoming.super_users.clone();
     if !incoming.log_level.is_empty() {
         current.log_level = incoming.log_level.clone();
     }
