@@ -65,6 +65,13 @@ pub struct Config {
     pub advertised_host: String,
     pub log_level: String,
     pub config_path: String,
+    pub cloudevents: String,
+    pub schema_enforce: bool,
+    pub schema_compat: String,
+    pub fifo: bool,
+    pub sqs_auto_dlq: bool,
+    pub sqs_max_receive: u32,
+    pub sqs_retry_backoff_ms: u64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -125,6 +132,13 @@ impl Default for Config {
             advertised_host: String::new(),
             log_level: String::new(),
             config_path: String::new(),
+            cloudevents: "normalize".into(),
+            schema_enforce: false,
+            schema_compat: "backward".into(),
+            fifo: false,
+            sqs_auto_dlq: true,
+            sqs_max_receive: 5,
+            sqs_retry_backoff_ms: 1000,
         }
     }
 }
@@ -219,6 +233,13 @@ pub fn parse(text: &str) -> Config {
             "raft_token" => cfg.raft_token = val,
             "advertised_host" | "advertised" => cfg.advertised_host = val,
             "log_level" => cfg.log_level = val,
+            "cloudevents" => cfg.cloudevents = val,
+            "schema_enforce" => cfg.schema_enforce = val == "true",
+            "schema_compat" => cfg.schema_compat = val,
+            "fifo" => cfg.fifo = val == "true",
+            "sqs_auto_dlq" => cfg.sqs_auto_dlq = val == "true",
+            "sqs_max_receive" => cfg.sqs_max_receive = val.parse().unwrap_or(5),
+            "sqs_retry_backoff_ms" => cfg.sqs_retry_backoff_ms = val.parse().unwrap_or(1000),
             _ => {}
         }
     }
@@ -288,6 +309,12 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
                 listener.name
             ));
         }
+        if !matches!(cfg.cloudevents.as_str(), "off" | "normalize" | "require") {
+            return Err(format!(
+                "cloudevents must be off, normalize or require, got {}",
+                cfg.cloudevents
+            ));
+        }
         let tls_on = crate::util::tls_enabled(&listener.tls);
         if crate::util::mtls_required(&listener.tls, &listener.auth) {
             if !tls_on {
@@ -344,6 +371,14 @@ pub fn apply_reload(current: &mut Config, incoming: &Config) -> Vec<String> {
     current.max_connections = incoming.max_connections;
     current.acl_enforce = incoming.acl_enforce;
     current.super_users = incoming.super_users.clone();
+    current.cloudevents = incoming.cloudevents.clone();
+    current.schema_enforce = incoming.schema_enforce;
+    current.schema_compat = incoming.schema_compat.clone();
+    current.fifo = incoming.fifo;
+    current.sqs_auto_dlq = incoming.sqs_auto_dlq;
+    current.sqs_max_receive = incoming.sqs_max_receive;
+    current.sqs_retry_backoff_ms = incoming.sqs_retry_backoff_ms;
+    current.otlp_endpoint = incoming.otlp_endpoint.clone();
     if !incoming.log_level.is_empty() {
         current.log_level = incoming.log_level.clone();
     }

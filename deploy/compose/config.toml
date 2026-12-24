@@ -14,6 +14,13 @@ region = "us-east-1"
 advertised_host = "127.0.0.1"
 log_level = "info"
 admin_token = "compose-admin-token"
+cloudevents = "normalize"
+schema_enforce = false
+schema_compat = "backward"
+fifo = false
+sqs_auto_dlq = true
+sqs_max_receive = 5
+sqs_retry_backoff_ms = 1000
 
 [[listeners]]
 name = "native"

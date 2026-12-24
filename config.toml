@@ -8,6 +8,13 @@ retention_ms = 604800000
 max_pending_bytes = 67108864
 fsync_on_produce = false
 region = "us-east-1"
+cloudevents = "normalize"
+schema_enforce = false
+schema_compat = "backward"
+fifo = false
+sqs_auto_dlq = true
+sqs_max_receive = 5
+sqs_retry_backoff_ms = 1000
 
 [[listeners]]
 name = "native"

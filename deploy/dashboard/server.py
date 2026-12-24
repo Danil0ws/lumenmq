@@ -82,11 +82,22 @@ def parse_native_fetch(payload):
         i += 4
         value = payload[i : i + vlen]
         i += vlen
+        text = value.decode("utf-8", "replace")
+        envelope = None
+        shown = text
+        if text.startswith("{") and "\"specversion\"" in text:
+            try:
+                envelope = json.loads(text)
+                data = envelope.get("data")
+                shown = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+            except json.JSONDecodeError:
+                envelope = None
         recs.append(
             {
                 "offset": offset,
                 "key": key.decode("utf-8", "replace"),
-                "value": value.decode("utf-8", "replace"),
+                "value": shown,
+                "cloudevent": envelope,
             }
         )
     return recs
@@ -550,10 +561,11 @@ def dispatch(payload):
             "metrics": "/metrics",
             "vars": "/debug/vars",
             "threads": "/debug/threads",
+            "schemas": "/schemas",
         }.get(action)
         if not path:
             raise RuntimeError("ação admin desconhecida")
-        status, body = admin_get(path, token=action in ("metrics", "vars", "threads"))
+        status, body = admin_get(path, token=action in ("metrics", "vars", "threads", "schemas"))
         return {"status": status, "body": body}
     if area == "native":
         return native_action(action, params)
@@ -589,7 +601,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path == "/api/catalog":
             status, ctype, body = json_bytes(
                 {
-                    "admin": ["healthz", "readyz", "metrics", "vars", "threads"],
+                    "admin": ["healthz", "readyz", "metrics", "vars", "threads", "schemas"],
                     "native": [
                         "ping",
                         "topics",

@@ -139,6 +139,7 @@ pub struct Broker {
     pub producer_seq: Mutex<HashMap<(i64, String, i32), (i32, i64)>>,
     pub spans: Mutex<Vec<String>>,
     pub raft: Mutex<RaftState>,
+    pub schemas: Mutex<crate::schema::Registry>,
     seq: Mutex<u64>,
 }
 impl Broker {
@@ -151,7 +152,7 @@ impl Broker {
             cfg,
             ready: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            data_dir,
+            data_dir: data_dir.clone(),
             topics: Mutex::new(HashMap::new()),
             offsets: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
@@ -166,6 +167,7 @@ impl Broker {
             producer_seq: Mutex::new(HashMap::new()),
             spans: Mutex::new(Vec::new()),
             raft: Mutex::new(RaftState::default()),
+            schemas: Mutex::new(crate::schema::Registry::load(&data_dir)),
             seq: Mutex::new(0),
         });
         b.load_meta();
@@ -308,6 +310,14 @@ impl Broker {
         value: Vec<u8>,
         headers: Vec<(String, Vec<u8>)>,
     ) -> Result<(i32, i64), String> {
+        let internal = headers
+            .iter()
+            .any(|(k, _)| k == "raft" || k == "__lumen_txn_marker");
+        let (value, headers) = if internal {
+            (value, headers)
+        } else {
+            crate::cloudevents::admit(self, topic, value, headers)?
+        };
         let t = self.ensure_topic(topic)?;
         let p = if partition >= 0 {
             partition as usize % t.partitions.len()
@@ -322,6 +332,11 @@ impl Broker {
             return crate::raft::client_produce(self, topic, p as i32, key, value);
         }
         let started = now_ms();
+        let trace = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("traceparent") || k == "ce-traceparent")
+            .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
+            .unwrap_or_default();
         let mut log = t.partitions[p].lock().unwrap();
         if log.pending_bytes.load(Ordering::Relaxed) + bytes > self.cfg.max_pending_bytes {
             self.metrics.produce_errors.fetch_add(1, Ordering::Relaxed);
@@ -342,7 +357,15 @@ impl Broker {
                     &self.metrics.produce_lat_buckets,
                     (now_ms() - started).max(0) as u64,
                 );
-                self.add_span("produce", "");
+                self.trace(
+                    "produce",
+                    &trace,
+                    &[
+                        ("messaging.system", "lumenmq"),
+                        ("messaging.destination", topic),
+                        ("messaging.operation", "publish"),
+                    ],
+                );
                 Ok((p as i32, off))
             }
             Err(e) => {
@@ -392,6 +415,15 @@ impl Broker {
         Metrics::observe(
             &self.metrics.fetch_lat_buckets,
             (now_ms() - started).max(0) as u64,
+        );
+        self.trace(
+            "fetch",
+            "",
+            &[
+                ("messaging.system", "lumenmq"),
+                ("messaging.destination", topic),
+                ("messaging.operation", "receive"),
+            ],
         );
         recs
     }
@@ -572,6 +604,85 @@ impl Broker {
                     .gc(self.cfg.retention_bytes, self.cfg.retention_ms);
             }
         }
+        self.redrive_dlq();
+    }
+    pub fn redrive_dlq(&self) {
+        let now = now_ms();
+        let mut moves: Vec<(String, crate::broker::SqsMessage)> = Vec::new();
+        {
+            let mut queues = self.queues.lock().unwrap();
+            let names: Vec<String> = queues.keys().cloned().collect();
+            for name in names {
+                let Some(q) = queues.get_mut(&name) else {
+                    continue;
+                };
+                if q.max_receive == 0 || q.dlq.is_empty() {
+                    continue;
+                }
+                let dlq = q.dlq.clone();
+                let max = q.max_receive;
+                q.messages.retain(|m| {
+                    if m.receive_count >= max && m.visible_at <= now {
+                        moves.push((dlq.clone(), m.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        for (dlq, m) in moves {
+            self.metrics.dlq_messages.fetch_add(1, Ordering::Relaxed);
+            self.enqueue_sqs(&dlq, m.body, m.group, m.attrs);
+            self.trace(
+                "sqs.dlq",
+                "",
+                &[
+                    ("messaging.system", "aws.sqs"),
+                    ("messaging.destination", &dlq),
+                    ("messaging.operation", "dlq"),
+                ],
+            );
+        }
+    }
+    pub fn enqueue_sqs(&self, queue: &str, body: String, group: String, attrs: Vec<SqsAttr>) {
+        let id = self.next_id("sqs");
+        let _ = self.produce(
+            &format!("sqs-{queue}"),
+            if group.is_empty() {
+                -1
+            } else {
+                (fnv1a(group.as_bytes()) % 4) as i32
+            },
+            group.clone().into_bytes(),
+            body.clone().into_bytes(),
+            vec![],
+        );
+        let mut queues = self.queues.lock().unwrap();
+        let fifo = queue.ends_with(".fifo") || self.live_cfg().fifo;
+        let q = queues.entry(queue.to_string()).or_insert_with(|| SqsQueue {
+            name: queue.into(),
+            fifo: queue.ends_with(".fifo"),
+            visibility_secs: 30,
+            delay_secs: 0,
+            dlq: String::new(),
+            max_receive: 0,
+            messages: VecDeque::new(),
+            dedup: HashMap::new(),
+            attrs: HashMap::new(),
+        });
+        if fifo {
+            q.fifo = true;
+        }
+        q.messages.push_back(SqsMessage {
+            id,
+            body,
+            receipt: String::new(),
+            visible_at: now_ms(),
+            receive_count: 0,
+            group,
+            attrs,
+        });
     }
     pub fn lag(&self) -> Vec<(String, String, i64)> {
         self.offsets
@@ -1018,13 +1129,17 @@ impl Broker {
         }
     }
     pub fn add_span(&self, name: &str, trace_id: &str) {
-        if self.cfg.otlp_endpoint.is_empty() {
+        self.trace(name, trace_id, &[]);
+    }
+    pub fn trace(&self, name: &str, parent: &str, attrs: &[(&str, &str)]) {
+        if self.live_cfg().otlp_endpoint.is_empty() {
             return;
         }
+        let span = crate::otel::start(name, parent, attrs);
         let mut spans = self.spans.lock().unwrap();
         if spans.len() >= 10000 {
             spans.remove(0);
         }
-        spans.push(format!("{{\"traceId\":\"{}\",\"spanId\":\"{:016x}\",\"name\":\"{}\",\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\"}}",trace_id,fnv1a(format!("{name}{}",now_ms()).as_bytes()),name,now_ms()*1_000_000,now_ms()*1_000_000));
+        spans.push(span);
     }
 }

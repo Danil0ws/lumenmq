@@ -27,7 +27,7 @@ bind nativo fora de loopback com `auth = none` recusa o start.
 
 Listeners simultâneos em `config.toml` (`[[listeners]]`): `lumen` (nativo),
 `kafka`, `aws-http` (SQS+SNS), `http` (admin: `/healthz`, `/readyz`,
-`/metrics`, `/debug/vars`, `/debug/threads`). Cada um com `tls = off|on|tls|mtls` e
+`/metrics`, `/debug/vars`, `/debug/threads`, `/schemas`). Cada um com `tls = off|on|tls|mtls` e
 `auth = none|mtls|sigv4|sasl`. `auth = "mtls"` exige certificado de cliente
 do mesmo modo que `tls = "mtls"`. `advertise` no listener (ou `advertised_host`
 global) define o host anunciado no Metadata Kafka e no `QueueUrl` SQS quando
@@ -157,7 +157,11 @@ antigo permanece e o log avisa.
 - **Raft mínimo** (`raft_id` + `raft_peers`, `raft_token` opcional): eleição
   com restrição de log, log matching (`prevIndex`/`prevTerm`), commit por
   maioria, produce só no líder e failover. Sem membership dinâmica e sem snapshot.
-- **OTLP/HTTP**: `otlp_endpoint` exporta spans (produce/aws) em batch JSON.
+- **CloudEvents 1.0**: padrão `cloudevents = "normalize"`. Payload cru é aceito e gravado como CloudEvents. Kafka usa modo binário (`ce-*` + valor original). Nativo e o log SQS usam JSON estruturado. `require` recusa evento sem `specversion`, `type`, `source` e `id`. `dataschema` aponta para o registry Avro (`POST /schemas/{subject}`).
+- **Schema registry**: contrato Avro versionado em `schemas.jsonl`, compatibilidade `backward` (também `forward` e `none`). Payload JSON ou Avro Confluent (magic `0` + id) é validado no produce.
+- **FIFO**: fila `.fifo` ou `FifoQueue=true`. Com `fifo = true`, o padrão FIFO vale para as filas. Ordem por `MessageGroupId`, dedup de 5 minutos.
+- **DLQ e retry**: `sqs_auto_dlq = true` cria `{fila}-dlq` e aplica `maxReceiveCount` (`sqs_max_receive`, padrão 5). A mensagem volta após o visibility timeout; cada retry soma `sqs_retry_backoff_ms`. Ao atingir o limite, vai para a DLQ.
+- **OTLP/HTTP**: `otlp_endpoint` exporta spans do tracer (produce, fetch, aws, dlq) com `traceparent` W3C em batch JSON.
 - **sendfile**: comando nativo `FETCH_SENDFILE` entrega o range bruto do log
   via `sendfile(2)` zero-copy apenas em socket plain do protocolo nativo
   (fallback pread fora de socket plain; TLS e fetch Kafka não usam sendfile).
@@ -197,7 +201,10 @@ Reproduzir: `cargo run --release --example bench` (in-process) e
 | SNS email | SMTP com AUTH LOGIN e TLS/STARTTLS (`smtp_tls`); sem SMTP configurado enfileira em tópico interno |
 | SQS estado de fila | Persistido (`sqs.tsv`, restart testado), inclusive MessageAttributes; escrita síncrona por request, sem WAL |
 | Raft/replicação | Eleição, log matching, commit por maioria, recusa de escrita no seguidor, token de peer; sem membership dinâmica ou snapshot |
-| OTLP export | OTLP/HTTP JSON (spans produce/aws); sem gRPC, sem amostragem |
+| CloudEvents | Padrão normalize; Kafka binário preserva o valor; nativo grava JSON estruturado |
+| Schema registry | Avro subset + versões + backward; sem o protocolo completo do Confluent |
+| SQS FIFO/DLQ | FIFO por grupo; auto DLQ e retry com backoff; redrive manual continua via RedrivePolicy |
+| OTLP export | Tracer OTLP/HTTP JSON com traceparent; sem gRPC, sem amostragem |
 | sendfile zero-copy | `FETCH_SENDFILE` nativo só em socket plain; fetch Kafka continua via buffer (framing) |
 | Orçamentos RAM/CPU | RSS ocioso ~3.3 MB; 1k conexões RSS 19–20 MB, fetch p99 0.29–0.46 ms medidos |
 | SNI/CRL/OCSP | SNI multi-cert e CRL testados com openssl; OCSP staple carregado de arquivo DER (resposta real do responder é responsabilidade do operador) |
